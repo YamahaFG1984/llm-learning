@@ -222,7 +222,8 @@ $ uv run bench.py --endpoint http://localhost:11434/v1 --model qwen2.5:1.5b --co
 
 <h3>4.1 关键接口骨架</h3>
 
-<div class="code" data-lang="python" data-file="bench.py">
+<div class="code-tabs">
+  <div class="code" data-lang="python" data-file="bench.py">
 <pre>
 @dataclass
 class RequestResult:
@@ -231,15 +232,61 @@ class RequestResult:
     output_tokens: int
     error: str | None
 
-async def one_request(client: AsyncOpenAI, model: str, prompt: str, max_tokens: int) -> RequestResult:
+async def one_request(client: AsyncOpenAI, model: str, prompt: str, max_tokens: int) -&gt; RequestResult:
     """发一个流式请求，记录 TTFT、总耗时与输出 token 数"""
 
-async def run_level(client, model, prompt, concurrency: int, total: int) -> list[RequestResult]:
+async def run_level(client, model, prompt, concurrency: int, total: int) -&gt; list[RequestResult]:
     """以固定并发数跑完 total 个请求"""
 
-def summarize(results: list[RequestResult], wall_time: float) -> dict:
+def summarize(results: list[RequestResult], wall_time: float) -&gt; dict:
     """汇总 P50 / P95 TTFT、单请求输出速度、总吞吐与错误数"""
 </pre>
+  </div>
+  <div class="code" data-lang="ts" data-file="bench.ts">
+<pre>
+export interface RequestResult {
+  ttft: number;          // 首 token 耗时（秒）
+  totalTime: number;     // 总耗时（秒）
+  outputTokens: number;
+  error?: string;
+}
+
+export async function oneRequest(
+  client: OpenAI, model: string, prompt: string, maxTokens: number,
+): Promise&lt;RequestResult&gt; { /* ... */ }
+
+export async function runLevel(
+  client: OpenAI, model: string, prompt: string, concurrency: number, total: number,
+): Promise&lt;RequestResult[]&gt; { /* ... */ }
+
+export function summarize(results: RequestResult[], wallTime: number) { /* ... */ }
+</pre>
+  </div>
+  <div class="code" data-lang="java" data-file="Bench.java">
+<pre>
+public record RequestResult(double ttft, double totalTime, int outputTokens, String error) {}
+
+public interface Benchmark {
+    RequestResult oneRequest(OpenAIClient client, String model, String prompt, int maxTokens);
+    List&lt;RequestResult&gt; runLevel(OpenAIClient client, String model, String prompt, int concurrency, int total);
+    Map&lt;String, Object&gt; summarize(List&lt;RequestResult&gt; results, double wallTime);
+}
+</pre>
+  </div>
+  <div class="code" data-lang="go" data-file="bench.go">
+<pre>
+type RequestResult struct {
+	TTFT         time.Duration // 首 token 耗时
+	TotalTime    time.Duration
+	OutputTokens int
+	Err          error
+}
+
+func OneRequest(ctx context.Context, client *openai.Client, model, prompt string, maxTokens int64) RequestResult { /* ... */ }
+func RunLevel(ctx context.Context, client *openai.Client, model, prompt string, concurrency, total int) []RequestResult { /* ... */ }
+func Summarize(results []RequestResult, wallTime time.Duration) Summary { /* ... */ }
+</pre>
+  </div>
 </div>
 
 <h2 id="steps">5. 实现步骤（里程碑）</h2>
@@ -288,10 +335,33 @@ ollama run qwen2.5:1.5b
 <details class="hint">
   <summary>提示 1：OpenAI SDK 怎么连本地 Ollama？</summary>
   <div class="hint-body">
-    <div class="code" data-lang="python">
+    <div class="code-tabs">
+      <div class="code" data-lang="python" data-file="ollama_client.py">
 <pre>
 client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")  # key 随便填，但不能为空
 </pre>
+      </div>
+      <div class="code" data-lang="ts" data-file="ollamaClient.ts">
+<pre>
+const client = new OpenAI({ baseURL: 'http://localhost:11434/v1', apiKey: 'ollama' });
+</pre>
+      </div>
+      <div class="code" data-lang="java" data-file="OllamaClient.java">
+<pre>
+OpenAIClient client = OpenAIOkHttpClient.builder()
+    .baseUrl("http://localhost:11434/v1")
+    .apiKey("ollama")
+    .build();
+</pre>
+      </div>
+      <div class="code" data-lang="go" data-file="ollama_client.go">
+<pre>
+client := openai.NewClient(
+	option.WithBaseURL("http://localhost:11434/v1"),
+	option.WithAPIKey("ollama"),
+)
+</pre>
+      </div>
     </div>
     <p>模型名直接填 <code>ollama list</code> 里显示的名称（如 <code>qwen2.5:1.5b</code>）。</p>
   </div>
@@ -300,7 +370,8 @@ client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")  # key �
 <details class="hint">
   <summary>提示 2：如何精确测 TTFT 和输出 token 数？</summary>
   <div class="hint-body">
-    <div class="code" data-lang="python">
+    <div class="code-tabs">
+      <div class="code" data-lang="python" data-file="measure_ttft.py">
 <pre>
 start = time.perf_counter()
 ttft = None
@@ -308,6 +379,47 @@ async for chunk in stream:
     if ttft is None and chunk.choices and chunk.choices[0].delta.content:
         ttft = time.perf_counter() - start
 </pre>
+      </div>
+      <div class="code" data-lang="ts" data-file="measureTtft.ts">
+<pre>
+const start = performance.now();
+let ttft: number | null = null;
+for await (const chunk of stream) {
+  if (ttft === null &amp;&amp; chunk.choices[0]?.delta?.content) {
+    ttft = (performance.now() - start) / 1000;
+  }
+}
+</pre>
+      </div>
+      <div class="code" data-lang="java" data-file="MeasureTtft.java">
+<pre>
+long start = System.nanoTime();
+double[] ttft = { -1 };
+try (var stream = client.chat().completions().createStreaming(params)) {
+    stream.stream().forEach(chunk -&gt; {
+        if (ttft[0] &lt; 0 &amp;&amp; !chunk.choices().isEmpty()
+                &amp;&amp; chunk.choices().get(0).delta().content().isPresent()) {
+            ttft[0] = (System.nanoTime() - start) / 1e9;
+        }
+    });
+}
+</pre>
+      </div>
+      <div class="code" data-lang="go" data-file="measure_ttft.go">
+<pre>
+start := time.Now()
+var ttft time.Duration
+stream := client.Chat.Completions.NewStreaming(ctx, params)
+defer stream.Close()
+
+for stream.Next() {
+	chunk := stream.Current()
+	if ttft == 0 &amp;&amp; len(chunk.Choices) &gt; 0 &amp;&amp; chunk.Choices[0].Delta.Content != "" {
+		ttft = time.Since(start)
+	}
+}
+</pre>
+      </div>
     </div>
     <p>优先通过 <code>stream_options={"include_usage": True}</code> 获取准确 token 数；若服务端不支持，可统计非空内容 chunk 数作近似。对比实验务必固定 <code>max_tokens</code> 且 <code>temperature=0</code>。</p>
   </div>
@@ -316,7 +428,8 @@ async for chunk in stream:
 <details class="hint">
   <summary>提示 3：异步并发控制与总吞吐口径</summary>
   <div class="hint-body">
-    <div class="code" data-lang="python">
+    <div class="code-tabs">
+      <div class="code" data-lang="python" data-file="concurrency.py">
 <pre>
 sem = asyncio.Semaphore(concurrency)
 async def limited():
@@ -324,6 +437,48 @@ async def limited():
         return await one_request(...)
 results = await asyncio.gather(*[limited() for _ in range(total)])
 </pre>
+      </div>
+      <div class="code" data-lang="ts" data-file="concurrency.ts">
+<pre>
+import pLimit from 'p-limit';
+
+const limit = pLimit(concurrency);
+const results = await Promise.all(
+  Array.from({ length: total }, () =&gt; limit(() =&gt; oneRequest(client, model, prompt, maxTokens))),
+);
+</pre>
+      </div>
+      <div class="code" data-lang="java" data-file="Concurrency.java">
+<pre>
+var sem = new Semaphore(concurrency);
+try (var exec = Executors.newVirtualThreadPerTaskExecutor()) {
+    var futures = IntStream.range(0, total).mapToObj(i -&gt; exec.submit(() -&gt; {
+        sem.acquire();
+        try { return oneRequest(client, model, prompt, maxTokens); }
+        finally { sem.release(); }
+    })).toList();
+    // 遍历 futures.get() 收集全部 RequestResult
+}
+</pre>
+      </div>
+      <div class="code" data-lang="go" data-file="concurrency.go">
+<pre>
+sem := make(chan struct{}, concurrency)
+results := make([]RequestResult, total)
+var wg sync.WaitGroup
+
+for i := range total {
+	wg.Add(1)
+	go func(idx int) {
+		defer wg.Done()
+		sem &lt;- struct{}{}
+		defer func() { &lt;-sem }()
+		results[idx] = OneRequest(ctx, client, model, prompt, maxTokens)
+	}(i)
+}
+wg.Wait()
+</pre>
+      </div>
     </div>
     <p><strong>注意口径：</strong>总吞吐 = 所有成功请求的输出 token 总和 ÷ 整轮压测的墙钟时间（wall time），千万不要把各请求速度直接相加。</p>
   </div>

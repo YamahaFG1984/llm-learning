@@ -287,7 +287,8 @@ code/
 
 <h3>4.3 关键接口骨架（供参考）</h3>
 
-<div class="code" data-lang="python" data-file="common/llm_client.py">
+<div class="code-tabs">
+  <div class="code" data-lang="python" data-file="common/llm_client.py">
 <pre>
 from dataclasses import dataclass
 from typing import Iterator
@@ -300,24 +301,123 @@ class Usage:
 class LLMClient:
     def __init__(self, api_key: str, base_url: str, model: str): ...
 
-    def chat(self, messages: list[dict], temperature: float = 0.7) -> tuple[str, Usage]:
+    def chat(self, messages: list[dict], temperature: float = 0.7) -&gt; tuple[str, Usage]:
         """非流式：返回完整回复和用量"""
 
-    def chat_stream(self, messages: list[dict], temperature: float = 0.7) -> Iterator[str]:
+    def chat_stream(self, messages: list[dict], temperature: float = 0.7) -&gt; Iterator[str]:
         """流式：逐段 yield 文本。思考一下：流式模式下，用量信息怎么拿到？"""
 </pre>
+  </div>
+  <div class="code" data-lang="ts" data-file="common/llmClient.ts">
+<pre>
+export interface Usage {
+  promptTokens: number;
+  completionTokens: number;
+}
+
+export interface Message {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export class LLMClient {
+  constructor(apiKey: string, baseURL: string, model: string) { /* ... */ }
+
+  /** 非流式：返回完整回复和用量 */
+  async chat(messages: Message[], temperature = 0.7): Promise&lt;{ content: string; usage: Usage }&gt; { /* ... */ }
+
+  /** 流式：逐段 yield 文本。思考：流式模式下如何返回 usage？ */
+  async *chatStream(messages: Message[], temperature = 0.7): AsyncGenerator&lt;string&gt; { /* ... */ }
+}
+</pre>
+  </div>
+  <div class="code" data-lang="java" data-file="common/LlmClient.java">
+<pre>
+public record Usage(long promptTokens, long completionTokens) {}
+public record Message(String role, String content) {}
+public record ChatReply(String content, Usage usage) {}
+
+public interface LlmClient {
+    /** 非流式：返回完整回复和用量 */
+    ChatReply chat(List&lt;Message&gt; messages, double temperature);
+
+    /** 流式：每收到一段文本就回调 onDelta，结束时返回用量 */
+    Usage chatStream(List&lt;Message&gt; messages, double temperature, Consumer&lt;String&gt; onDelta);
+}
+</pre>
+  </div>
+  <div class="code" data-lang="go" data-file="common/llm_client.go">
+<pre>
+type Usage struct {
+	PromptTokens     int64
+	CompletionTokens int64
+}
+
+type Message struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type LLMClient interface {
+	// 非流式：返回完整回复与用量
+	Chat(ctx context.Context, messages []Message, temp float64) (string, Usage, error)
+	// 流式：每收到一段文本调用 onDelta，结束返回用量
+	ChatStream(ctx context.Context, messages []Message, temp float64, onDelta func(string)) (Usage, error)
+}
+</pre>
+  </div>
 </div>
 
-<div class="code" data-lang="python" data-file="p01_cli_chat/session.py">
+<div class="code-tabs">
+  <div class="code" data-lang="python" data-file="p01_cli_chat/session.py">
 <pre>
 class ChatSession:
     def __init__(self, client: LLMClient, system_prompt: str | None = None): ...
-    def ask(self, user_input: str) -> Iterator[str]:
+    def ask(self, user_input: str) -&gt; Iterator[str]:
         """发送并流式返回，结束后把完整回复存进历史"""
-    def clear(self) -> None: ...
-    def save(self, path: str) -> None: ...
-    def load(self, path: str) -> None: ...
+    def clear(self) -&gt; None: ...
+    def save(self, path: str) -&gt; None: ...
+    def load(self, path: str) -&gt; None: ...
 </pre>
+  </div>
+  <div class="code" data-lang="ts" data-file="p01_cli_chat/session.ts">
+<pre>
+export class ChatSession {
+  constructor(private client: LLMClient, systemPrompt?: string) { /* ... */ }
+  /** 发送并流式产出文本，结束后把完整回复写入历史 */
+  async *ask(userInput: string): AsyncGenerator&lt;string&gt; { /* ... */ }
+  clear(): void { /* ... */ }
+  async save(path: string): Promise&lt;void&gt; { /* ... */ }
+  async load(path: string): Promise&lt;void&gt; { /* ... */ }
+}
+</pre>
+  </div>
+  <div class="code" data-lang="java" data-file="p01/ChatSession.java">
+<pre>
+public class ChatSession {
+    public ChatSession(LlmClient client, String systemPrompt) { /* ... */ }
+    /** 发送并流式回调，结束后把完整回复追加到历史 */
+    public Usage ask(String userInput, Consumer&lt;String&gt; onDelta) { /* ... */ }
+    public void clear() { /* ... */ }
+    public void save(Path path) throws IOException { /* ... */ }
+    public void load(Path path) throws IOException { /* ... */ }
+}
+</pre>
+  </div>
+  <div class="code" data-lang="go" data-file="p01/session.go">
+<pre>
+type ChatSession struct {
+	client   LLMClient
+	messages []Message
+}
+
+func NewChatSession(client LLMClient, systemPrompt string) *ChatSession { /* ... */ }
+func (s *ChatSession) Ask(ctx context.Context, userInput string, onDelta func(string)) (Usage, error) { /* ... */ }
+func (s *ChatSession) Clear()                { /* ... */ }
+func (s *ChatSession) Save(path string) error { /* ... */ }
+func (s *ChatSession) Load(path string) error { /* ... */ }
+</pre>
+  </div>
 </div>
 
 <h2 id="steps">5. 实现步骤（里程碑）</h2>
@@ -407,7 +507,8 @@ class ChatSession:
   <summary>提示 1：DeepSeek 怎么用 openai SDK 调用？</summary>
   <div class="hint-body">
     <p>DeepSeek 完全兼容 OpenAI 的接口格式，只需修改 <code>base_url</code>：</p>
-    <div class="code" data-lang="python">
+    <div class="code-tabs">
+      <div class="code" data-lang="python" data-file="hello_llm.py">
 <pre>
 from openai import OpenAI
 
@@ -419,6 +520,59 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 print(resp.usage)
 </pre>
+      </div>
+      <div class="code" data-lang="ts" data-file="helloLlm.ts">
+<pre>
+import OpenAI from 'openai';
+
+const client = new OpenAI({
+  apiKey: process.env.DEEPSEEK_API_KEY,
+  baseURL: 'https://api.deepseek.com',
+});
+const resp = await client.chat.completions.create({
+  model: 'deepseek-chat',
+  messages: [{ role: 'user', content: '你好' }],
+});
+console.log(resp.choices[0].message.content);
+console.log(resp.usage);
+</pre>
+      </div>
+      <div class="code" data-lang="java" data-file="HelloLlm.java">
+<pre>
+// 依赖：com.openai:openai-java
+OpenAIClient client = OpenAIOkHttpClient.builder()
+    .apiKey(System.getenv("DEEPSEEK_API_KEY"))
+    .baseUrl("https://api.deepseek.com")
+    .build();
+
+var params = ChatCompletionCreateParams.builder()
+    .model("deepseek-chat")
+    .addUserMessage("你好")
+    .build();
+
+ChatCompletion resp = client.chat().completions().create(params);
+System.out.println(resp.choices().get(0).message().content().orElse(""));
+System.out.println(resp.usage().orElse(null));
+</pre>
+      </div>
+      <div class="code" data-lang="go" data-file="hello_llm.go">
+<pre>
+// 依赖：github.com/openai/openai-go
+client := openai.NewClient(
+	option.WithAPIKey(os.Getenv("DEEPSEEK_API_KEY")),
+	option.WithBaseURL("https://api.deepseek.com"),
+)
+resp, err := client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
+	Model:    "deepseek-chat",
+	Messages: []openai.ChatCompletionMessageParamUnion{openai.UserMessage("你好")},
+})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(resp.Choices[0].Message.Content)
+fmt.Printf("tokens: in=%d out=%d\n", resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
+</pre>
+      </div>
     </div>
     <p>通义千问的 base_url 是 <code>https://dashscope.aliyuncs.com/compatible-mode/v1</code>，智谱的是 <code>https://open.bigmodel.cn/api/paas/v4/</code>，具体以官方文档为准。</p>
   </div>
@@ -427,7 +581,8 @@ print(resp.usage)
 <details class="hint">
   <summary>提示 2：流式输出怎么写？</summary>
   <div class="hint-body">
-    <div class="code" data-lang="python">
+    <div class="code-tabs">
+      <div class="code" data-lang="python" data-file="stream.py">
 <pre>
 stream = client.chat.completions.create(model=..., messages=..., stream=True)
 for chunk in stream:
@@ -435,6 +590,51 @@ for chunk in stream:
     if delta:
         print(delta, end="", flush=True)
 </pre>
+      </div>
+      <div class="code" data-lang="ts" data-file="stream.ts">
+<pre>
+const stream = await client.chat.completions.create({
+  model: 'deepseek-chat',
+  messages,
+  stream: true,
+});
+for await (const chunk of stream) {
+  const delta = chunk.choices[0]?.delta?.content;
+  if (delta) process.stdout.write(delta);
+}
+</pre>
+      </div>
+      <div class="code" data-lang="java" data-file="StreamExample.java">
+<pre>
+try (StreamResponse&lt;ChatCompletionChunk&gt; stream =
+        client.chat().completions().createStreaming(params)) {
+    stream.stream().forEach(chunk -&gt; {
+        if (!chunk.choices().isEmpty()) {
+            chunk.choices().get(0).delta().content().ifPresent(delta -&gt; {
+                System.out.print(delta);
+                System.out.flush();
+            });
+        }
+    });
+}
+</pre>
+      </div>
+      <div class="code" data-lang="go" data-file="stream.go">
+<pre>
+stream := client.Chat.Completions.NewStreaming(ctx, params)
+defer stream.Close()
+
+for stream.Next() {
+	chunk := stream.Current()
+	if len(chunk.Choices) &gt; 0 &amp;&amp; chunk.Choices[0].Delta.Content != "" {
+		fmt.Print(chunk.Choices[0].Delta.Content)
+	}
+}
+if err := stream.Err(); err != nil {
+	return err
+}
+</pre>
+      </div>
     </div>
     <p>注意 <code>flush=True</code>，否则终端会缓冲输出看不到逐字效果。同时要把每段 <code>delta</code> 收集起来拼成完整回复，再存进对话历史。</p>
   </div>
@@ -451,7 +651,8 @@ for chunk in stream:
 <details class="hint">
   <summary>提示 4：生成器里怎么在流结束后执行“存历史”的逻辑？</summary>
   <div class="hint-body">
-    <div class="code" data-lang="python">
+    <div class="code-tabs">
+      <div class="code" data-lang="python" data-file="session.py">
 <pre>
 def ask(self, user_input):
     self.messages.append({"role": "user", "content": user_input})
@@ -461,6 +662,51 @@ def ask(self, user_input):
         yield piece
     self.messages.append({"role": "assistant", "content": "".join(parts)})
 </pre>
+      </div>
+      <div class="code" data-lang="ts" data-file="session.ts">
+<pre>
+async *ask(userInput: string): AsyncGenerator&lt;string&gt; {
+  this.messages.push({ role: 'user', content: userInput });
+  const parts: string[] = [];
+  for await (const piece of this.client.chatStream(this.messages)) {
+    parts.push(piece);
+    yield piece;
+  }
+  this.messages.push({ role: 'assistant', content: parts.join('') });
+}
+</pre>
+      </div>
+      <div class="code" data-lang="java" data-file="ChatSession.java">
+<pre>
+public Usage ask(String userInput, Consumer&lt;String&gt; onDelta) {
+    messages.add(new Message("user", userInput));
+    var full = new StringBuilder();
+    Usage usage = client.chatStream(messages, temperature, piece -&gt; {
+        full.append(piece);
+        onDelta.accept(piece);
+    });
+    messages.add(new Message("assistant", full.toString()));
+    return usage;
+}
+</pre>
+      </div>
+      <div class="code" data-lang="go" data-file="session.go">
+<pre>
+func (s *ChatSession) Ask(ctx context.Context, userInput string, onDelta func(string)) (Usage, error) {
+	s.messages = append(s.messages, Message{Role: "user", Content: userInput})
+	var full strings.Builder
+	usage, err := s.client.ChatStream(ctx, s.messages, s.temp, func(piece string) {
+		full.WriteString(piece)
+		onDelta(piece)
+	})
+	if err != nil {
+		return usage, err
+	}
+	s.messages = append(s.messages, Message{Role: "assistant", Content: full.String()})
+	return usage, nil
+}
+</pre>
+      </div>
     </div>
     <p><strong>进一步思考：</strong>如果流式输出进行到一半网络断了，<code>messages</code> 会处于什么状态？下一轮对话会不会出错？你该怎么处理？</p>
   </div>

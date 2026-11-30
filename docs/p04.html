@@ -296,7 +296,8 @@ code/p04_doc_rag/
 
 <h3>4.3 关键接口骨架</h3>
 
-<div class="code" data-lang="python" data-file="chunker.py &amp; embedder.py &amp; retriever.py">
+<div class="code-tabs">
+  <div class="code" data-lang="python" data-file="chunker.py &amp; embedder.py &amp; retriever.py">
 <pre>
 @dataclass
 class Chunk:
@@ -306,21 +307,92 @@ class Chunk:
     heading: str      # 所在标题路径，如 "upstream 模块 &gt; server 指令"
     index: int
 
-def chunk_fixed(text: str, source: str, size: int = 500, overlap: int = 80) -> list[Chunk]: ...
-def chunk_markdown(text: str, source: str, max_size: int = 800) -> list[Chunk]: ...
+def chunk_fixed(text: str, source: str, size: int = 500, overlap: int = 80) -&gt; list[Chunk]: ...
+def chunk_markdown(text: str, source: str, max_size: int = 800) -&gt; list[Chunk]: ...
 
 class Embedder(Protocol):
-    def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
-    def embed_query(self, text: str) -> list[float]: ...
+    def embed_documents(self, texts: list[str]) -&gt; list[list[float]]: ...
+    def embed_query(self, text: str) -&gt; list[float]: ...
 
 @dataclass
 class Hit:
     chunk: Chunk
     score: float      # 相似度，越大越相似
 
-def retrieve(query: str, k: int = 5, source: str | None = None) -> list[Hit]: ...
-def answer(query: str, hits: list[Hit]) -> tuple[str, list[Hit]]: ...
+def retrieve(query: str, k: int = 5, source: str | None = None) -&gt; list[Hit]: ...
+def answer(query: str, hits: list[Hit]) -&gt; tuple[str, list[Hit]]: ...
 </pre>
+  </div>
+  <div class="code" data-lang="ts" data-file="rag.ts">
+<pre>
+export interface Chunk {
+  id: string;        // 建议用 "文件路径#序号"
+  text: string;
+  source: string;
+  heading: string;
+  index: number;
+}
+
+export interface Embedder {
+  embedDocuments(texts: string[]): Promise&lt;number[][]&gt;;
+  embedQuery(text: string): Promise&lt;number[]&gt;;
+}
+
+export interface Hit {
+  chunk: Chunk;
+  score: number;     // 相似度，越大越相似
+}
+
+export function chunkFixed(text: string, source: string, size = 500, overlap = 80): Chunk[] { /* ... */ }
+export function chunkMarkdown(text: string, source: string, maxSize = 800): Chunk[] { /* ... */ }
+export async function retrieve(query: string, k = 5, source?: string): Promise&lt;Hit[]&gt; { /* ... */ }
+export async function answer(query: string, hits: Hit[]): Promise&lt;{ text: string; cited: Hit[] }&gt; { /* ... */ }
+</pre>
+  </div>
+  <div class="code" data-lang="java" data-file="RagPipeline.java">
+<pre>
+public record Chunk(String id, String text, String source, String heading, int index) {}
+public record Hit(Chunk chunk, double score) {}
+public record Answer(String text, List&lt;Hit&gt; cited) {}
+
+public interface Embedder {
+    List&lt;float[]&gt; embedDocuments(List&lt;String&gt; texts);
+    float[] embedQuery(String text);
+}
+
+public interface RagService {
+    List&lt;Chunk&gt; chunkFixed(String text, String source, int size, int overlap);
+    List&lt;Chunk&gt; chunkMarkdown(String text, String source, int maxSize);
+    List&lt;Hit&gt; retrieve(String query, int k, String sourceFilter);
+    Answer answer(String query, List&lt;Hit&gt; hits);
+}
+</pre>
+  </div>
+  <div class="code" data-lang="go" data-file="rag.go">
+<pre>
+type Chunk struct {
+	ID      string `json:"id"`
+	Text    string `json:"text"`
+	Source  string `json:"source"`
+	Heading string `json:"heading"`
+	Index   int    `json:"index"`
+}
+
+type Hit struct {
+	Chunk Chunk
+	Score float64 // 相似度，越大越相似
+}
+
+type Embedder interface {
+	EmbedDocuments(ctx context.Context, texts []string) ([][]float32, error)
+	EmbedQuery(ctx context.Context, text string) ([]float32, error)
+}
+
+func ChunkFixed(text, source string, size, overlap int) []Chunk { /* ... */ }
+func Retrieve(ctx context.Context, query string, k int, source string) ([]Hit, error) { /* ... */ }
+func Answer(ctx context.Context, query string, hits []Hit) (string, []Hit, error) { /* ... */ }
+</pre>
+  </div>
 </div>
 
 <div class="box note">
@@ -387,13 +459,62 @@ markdown-800      0.65    0.90    0.74   0.85
 <details class="hint">
   <summary>提示 1：本地 Embedding 模型怎么跑？</summary>
   <div class="hint-body">
-    <div class="code" data-lang="python">
+    <div class="code-tabs">
+      <div class="code" data-lang="python" data-file="embedder.py">
 <pre>
 from sentence_transformers import SentenceTransformer
 
 model = SentenceTransformer("BAAI/bge-small-zh-v1.5")
 vecs = model.encode(["句子一", "句子二"], normalize_embeddings=True)
 </pre>
+      </div>
+      <div class="code" data-lang="ts" data-file="embedder.ts">
+<pre>
+// 非 Python 推荐直接调本地 Ollama (ollama pull bge-m3) 或云端兼容 Embedding API
+import OpenAI from 'openai';
+
+const client = new OpenAI({ baseURL: 'http://localhost:11434/v1', apiKey: 'ollama' });
+const res = await client.embeddings.create({
+  model: 'bge-m3',
+  input: ['句子一', '句子二'],
+});
+const vecs = res.data.map((d) =&gt; d.embedding);
+</pre>
+      </div>
+      <div class="code" data-lang="java" data-file="EmbedderExample.java">
+<pre>
+// 通过 OpenAI 兼容端点调用本地 Ollama 或通义 text-embedding-v3
+OpenAIClient client = OpenAIOkHttpClient.builder()
+    .baseUrl("http://localhost:11434/v1")
+    .apiKey("ollama")
+    .build();
+
+var params = EmbeddingCreateParams.builder()
+    .model("bge-m3")
+    .inputOfArrayOfStrings(List.of("句子一", "句子二"))
+    .build();
+
+var vecs = client.embeddings().create(params).data().stream()
+    .map(Embedding::embedding)
+    .toList();
+</pre>
+      </div>
+      <div class="code" data-lang="go" data-file="embedder.go">
+<pre>
+// 通过 OpenAI 兼容端点调用本地 Ollama 或云端 Embedding API
+client := openai.NewClient(
+	option.WithBaseURL("http://localhost:11434/v1"),
+	option.WithAPIKey("ollama"),
+)
+resp, err := client.Embeddings.New(ctx, openai.EmbeddingNewParams{
+	Model: "bge-m3",
+	Input: openai.EmbeddingNewParamsInputUnion{
+		OfArrayOfStrings: []string{"句子一", "句子二"},
+	},
+})
+// resp.Data[i].Embedding 即为对应的浮点向量
+</pre>
+      </div>
     </div>
     <p><code>normalize_embeddings=True</code> 把向量归一化到单位长度，此时点积直接等于余弦相似度。下载慢时可配置 <code>HF_ENDPOINT</code> 镜像或从 ModelScope 拉取。</p>
     <p>关于查询指令：bge 模型卡建议在“短问题检索长段落”时可给查询加前缀 <code>为这个句子生成表示以用于检索相关文章：</code>（文档不加）。v1.5 不加也能用，正好拿评测集对比看看差异。</p>
@@ -403,7 +524,8 @@ vecs = model.encode(["句子一", "句子二"], normalize_embeddings=True)
 <details class="hint">
   <summary>提示 2：Chroma 基本用法与距离换算</summary>
   <div class="hint-body">
-    <div class="code" data-lang="python">
+    <div class="code-tabs">
+      <div class="code" data-lang="python" data-file="store.py">
 <pre>
 import chromadb
 
@@ -412,6 +534,57 @@ col = client.get_or_create_collection("docs", metadata={"hnsw:space": "cosine"})
 col.upsert(ids=[...], embeddings=[...], documents=[...], metadatas=[...])
 res = col.query(query_embeddings=[qvec], n_results=5, where={"source": "nginx"})
 </pre>
+      </div>
+      <div class="code" data-lang="ts" data-file="store.ts">
+<pre>
+// 非 Python 客户端需先启动 Chroma 服务：docker run -p 8000:8000 chromadb/chroma
+import { ChromaClient } from 'chromadb';
+
+const client = new ChromaClient({ path: 'http://localhost:8000' });
+const col = await client.getOrCreateCollection({
+  name: 'docs',
+  metadata: { 'hnsw:space': 'cosine' },
+});
+await col.upsert({ ids, embeddings, documents, metadatas });
+const res = await col.query({
+  queryEmbeddings: [qvec],
+  nResults: 5,
+  where: { source: 'nginx' },
+});
+</pre>
+      </div>
+      <div class="code" data-lang="java" data-file="VectorStore.java">
+<pre>
+// 使用 LangChain4j 的 ChromaEmbeddingStore 对接 Chroma HTTP 服务
+var store = ChromaEmbeddingStore.builder()
+    .baseUrl("http://localhost:8000")
+    .collectionName("docs")
+    .build();
+
+store.add(Embedding.from(vec), TextSegment.from(text, Metadata.from("source", "nginx")));
+var req = EmbeddingSearchRequest.builder()
+    .queryEmbedding(Embedding.from(qvec))
+    .maxResults(5)
+    .filter(metadataKey("source").isEqualTo("nginx"))
+    .build();
+var matches = store.search(req).matches();
+</pre>
+      </div>
+      <div class="code" data-lang="go" data-file="store.go">
+<pre>
+// 依赖：github.com/amikos-tech/chroma-go（对接 Chroma HTTP 服务）
+client, _ := chroma.NewClient("http://localhost:8000")
+col, _ := client.GetOrCreateCollection(ctx, "docs",
+	types.WithHNSWSpace("cosine"),
+)
+_, _ = col.Upsert(ctx, embeddings, metadatas, documents, ids)
+res, _ := col.QueryWithOptions(ctx,
+	types.WithQueryEmbeddings(qvec),
+	types.WithNResults(5),
+	types.WithWhereMap(map[string]any{"source": "nginx"}),
+)
+</pre>
+      </div>
     </div>
     <ul>
       <li>Chroma 返回的是<strong>距离（distance）</strong>而不是相似度；使用余弦距离时，相似度 ≈ <code>1 - distance</code>。</li>

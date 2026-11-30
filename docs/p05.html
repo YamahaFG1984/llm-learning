@@ -293,15 +293,61 @@ code/p05_ai_backend/
 
 <h3>4.3 关键接口骨架</h3>
 
-<div class="code" data-lang="python" data-file="app/llm.py &amp; app/services/chat.py">
+<div class="code-tabs">
+  <div class="code" data-lang="python" data-file="app/llm.py &amp; app/services/chat.py">
 <pre>
 class AsyncLLM:
-    async def stream_chat(self, messages: list[dict], model: str) -> AsyncIterator[StreamEvent]:
+    async def stream_chat(self, messages: list[dict], model: str) -&gt; AsyncIterator[StreamEvent]:
         """逐段产出文本；结束时产出携带 usage 的事件"""
 
-async def send_message(user: User, conv_id: int, content: str, use_kb: bool) -> AsyncIterator[str]:
+async def send_message(user: User, conv_id: int, content: str, use_kb: bool) -&gt; AsyncIterator[str]:
     """权限检查 → 读历史 → 可选 RAG 检索 → 调用模型 → 产出 SSE 文本 → 落库与记账"""
 </pre>
+  </div>
+  <div class="code" data-lang="ts" data-file="src/services/chat.ts">
+<pre>
+export type StreamEvent =
+  | { type: 'delta'; text: string }
+  | { type: 'done'; promptTokens: number; completionTokens: number };
+
+export interface AsyncLLM {
+  streamChat(messages: Message[], model: string, signal?: AbortSignal): AsyncGenerator&lt;StreamEvent&gt;;
+}
+
+export async function* sendMessage(
+  user: User, convId: number, content: string, useKb: boolean, signal?: AbortSignal,
+): AsyncGenerator&lt;{ event: string; data: string }&gt; {
+  /* 权限检查 → 读历史 → 可选 RAG → 调用模型 → 产出 SSE → 落库记账 */
+}
+</pre>
+  </div>
+  <div class="code" data-lang="java" data-file="ChatService.java">
+<pre>
+public sealed interface StreamEvent permits StreamEvent.Delta, StreamEvent.Done {
+    record Delta(String text) implements StreamEvent {}
+    record Done(long promptTokens, long completionTokens) implements StreamEvent {}
+}
+
+public interface ChatService {
+    /** 使用 Project Reactor Flux 或 SseEmitter 异步推送流式事件 */
+    Flux&lt;ServerSentEvent&lt;String&gt;&gt; sendMessage(User user, long convId, String content, boolean useKb);
+}
+</pre>
+  </div>
+  <div class="code" data-lang="go" data-file="service/chat.go">
+<pre>
+type StreamEvent struct {
+	Type  string // "delta" | "done" | "error"
+	Text  string
+	Usage *Usage
+}
+
+type ChatService interface {
+	// 通过 ctx 控制客户端断开取消；事件写入 out channel 供 HTTP Handler 推送 SSE
+	SendMessage(ctx context.Context, user User, convID int64, content string, useKB bool, out chan&lt;- StreamEvent) error
+}
+</pre>
+  </div>
 </div>
 
 <h2 id="steps">5. 实现步骤（里程碑）</h2>
@@ -353,7 +399,8 @@ async def send_message(user: User, conv_id: int, content: str, use_kb: bool) -> 
 <details class="hint">
   <summary>提示 1：FastAPI 里怎么返回 SSE？</summary>
   <div class="hint-body">
-    <div class="code" data-lang="python">
+    <div class="code-tabs">
+      <div class="code" data-lang="python" data-file="FastAPI SSE">
 <pre>
 async def gen():
     async for piece in llm.stream_chat(...):
@@ -362,6 +409,67 @@ async def gen():
 
 return StreamingResponse(gen(), media_type="text/event-stream")
 </pre>
+      </div>
+      <div class="code" data-lang="ts" data-file="Hono SSE (src/routes/chat.ts)">
+<pre>
+import { streamSSE } from 'hono/streaming';
+
+app.post('/v1/conversations/:id/messages', (c) =&gt; {
+  return streamSSE(c, async (sse) =&gt; {
+    const controller = new AbortController();
+    sse.onAbort(() =&gt; controller.abort()); // 客户端断开时取消上游
+
+    for await (const piece of llm.streamChat(messages, model, controller.signal)) {
+      await sse.writeSSE({ event: 'delta', data: JSON.stringify({ text: piece }) });
+    }
+    await sse.writeSSE({ event: 'done', data: JSON.stringify(meta) });
+  });
+});
+</pre>
+      </div>
+      <div class="code" data-lang="java" data-file="Spring Boot SseEmitter">
+<pre>
+@PostMapping(value = "/v1/conversations/{id}/messages", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+public SseEmitter sendMessage(@PathVariable long id, @RequestBody MsgReq req) {
+    var emitter = new SseEmitter(120_000L);
+    Thread.startVirtualThread(() -&gt; {
+        try {
+            llm.streamChat(messages, piece -&gt;
+                emitter.send(SseEmitter.event().name("delta").data(Map.of("text", piece))));
+            emitter.send(SseEmitter.event().name("done").data(meta));
+            emitter.complete();
+        } catch (Exception e) {
+            emitter.completeWithError(e);
+        }
+    });
+    return emitter;
+}
+</pre>
+      </div>
+      <div class="code" data-lang="go" data-file="Go net/http SSE">
+<pre>
+func handleSendMessage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no") // 防止 nginx 缓冲
+	flusher, _ := w.(http.Flusher)
+
+	// r.Context() 在客户端断开时自动取消，透传给上游 SDK 即可止损
+	err := llm.StreamChat(r.Context(), messages, func(piece string) {
+		b, _ := json.Marshal(map[string]string{"text": piece})
+		fmt.Fprintf(w, "event: delta\ndata: %s\n\n", b)
+		flusher.Flush()
+	})
+	if err != nil {
+		fmt.Fprintf(w, "event: error\ndata: %q\n\n", err.Error())
+		flusher.Flush()
+		return
+	}
+	fmt.Fprintf(w, "event: done\ndata: %s\n\n", metaJSON)
+	flusher.Flush()
+}
+</pre>
+      </div>
     </div>
     <p>注意每条 SSE 事件必须以<strong>两个换行符 <code>\n\n</code></strong> 结尾；也可以用 <code>sse-starlette</code> 库省去手工拼装。</p>
   </div>

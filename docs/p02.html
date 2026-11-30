@@ -265,7 +265,8 @@ code/p02_log_analyzer/
 
 <h3>4.3 关键接口骨架</h3>
 
-<div class="code" data-lang="python" data-file="schema.py">
+<div class="code-tabs">
+  <div class="code" data-lang="python" data-file="schema.py">
 <pre>
 from enum import Enum
 from pydantic import BaseModel, Field
@@ -288,9 +289,78 @@ class Report(BaseModel):
     summary: str
     issues: list[Issue]
 </pre>
+  </div>
+  <div class="code" data-lang="ts" data-file="schema.ts">
+<pre>
+import { z } from 'zod';
+
+export const SeveritySchema = z.enum(['critical', 'warning', 'info']);
+
+export const IssueSchema = z.object({
+  title: z.string(),
+  severity: SeveritySchema,
+  count: z.number().int().min(0),
+  component: z.string(),
+  root_cause: z.string(),
+  suggested_commands: z.array(z.string()),
+  confidence: z.number().min(0).max(1),
+});
+
+export const ReportSchema = z.object({
+  summary: z.string(),
+  issues: z.array(IssueSchema),
+});
+
+export type Report = z.infer&lt;typeof ReportSchema&gt;;
+</pre>
+  </div>
+  <div class="code" data-lang="java" data-file="Report.java">
+<pre>
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.*;
+import java.util.List;
+
+public enum Severity { critical, warning, info }
+
+public record Issue(
+    @NotBlank String title,
+    @NotNull Severity severity,
+    @Min(0) int count,
+    @NotBlank String component,
+    @NotBlank String root_cause,
+    @NotNull List&lt;String&gt; suggested_commands,
+    @DecimalMin("0.0") @DecimalMax("1.0") double confidence
+) {}
+
+public record Report(
+    @NotBlank String summary,
+    @NotNull @Valid List&lt;Issue&gt; issues
+) {}
+</pre>
+  </div>
+  <div class="code" data-lang="go" data-file="schema.go">
+<pre>
+// 配合 github.com/go-playground/validator/v10 校验
+type Issue struct {
+	Title             string   `json:"title" validate:"required"`
+	Severity          string   `json:"severity" validate:"oneof=critical warning info"`
+	Count             int      `json:"count" validate:"gte=0"`
+	Component         string   `json:"component" validate:"required"`
+	RootCause         string   `json:"root_cause" validate:"required"`
+	SuggestedCommands []string `json:"suggested_commands" validate:"required"`
+	Confidence        float64  `json:"confidence" validate:"gte=0,lte=1"`
+}
+
+type Report struct {
+	Summary string  `json:"summary" validate:"required"`
+	Issues  []Issue `json:"issues" validate:"required,dive"`
+}
+</pre>
+  </div>
 </div>
 
-<div class="code" data-lang="python" data-file="preprocess.py &amp; analyzer.py">
+<div class="code-tabs">
+  <div class="code" data-lang="python" data-file="preprocess.py &amp; analyzer.py">
 <pre>
 @dataclass
 class LogPattern:
@@ -300,12 +370,61 @@ class LogPattern:
     first_seen: str | None
     last_seen: str | None
 
-def preprocess(lines: Iterable[str]) -> list[LogPattern]:
+def preprocess(lines: Iterable[str]) -&gt; list[LogPattern]:
     """解析 → 脱敏 → 归一化 → 聚合，按 count 降序返回"""
 
-def analyze(patterns: list[LogPattern], prompt_version: str = "v1") -> Report:
+def analyze(patterns: list[LogPattern], prompt_version: str = "v1") -&gt; Report:
     """组装 Prompt，调用模型，Pydantic 校验，失败时带错误信息重试"""
 </pre>
+  </div>
+  <div class="code" data-lang="ts" data-file="preprocess.ts &amp; analyzer.ts">
+<pre>
+export interface LogPattern {
+  template: string;       // 归一化后的模板
+  count: number;
+  samples: string[];      // 保留 1～3 条脱敏后的原始样例
+  firstSeen?: string;
+  lastSeen?: string;
+}
+
+export function preprocess(lines: Iterable&lt;string&gt;): LogPattern[] { /* ... */ }
+
+export async function analyze(patterns: LogPattern[], promptVersion = 'v1'): Promise&lt;Report&gt; {
+  /* 组装 Prompt → 调用模型 → Zod 校验 → 失败时带报错信息重试 */
+}
+</pre>
+  </div>
+  <div class="code" data-lang="java" data-file="LogAnalyzer.java">
+<pre>
+public record LogPattern(
+    String template,
+    int count,
+    List&lt;String&gt; samples,
+    String firstSeen,
+    String lastSeen
+) {}
+
+public interface LogAnalyzer {
+    List&lt;LogPattern&gt; preprocess(Stream&lt;String&gt; lines);
+    Report analyze(List&lt;LogPattern&gt; patterns, String promptVersion);
+}
+</pre>
+  </div>
+  <div class="code" data-lang="go" data-file="analyzer.go">
+<pre>
+type LogPattern struct {
+	Template  string   `json:"template"`
+	Count     int      `json:"count"`
+	Samples   []string `json:"samples"`
+	FirstSeen string   `json:"first_seen,omitempty"`
+	LastSeen  string   `json:"last_seen,omitempty"`
+}
+
+func Preprocess(r io.Reader) ([]LogPattern, error) { /* 解析 → 脱敏 → 归一化 → 聚合 */ }
+
+func Analyze(ctx context.Context, patterns []LogPattern, promptVer string) (*Report, error) { /* ... */ }
+</pre>
+  </div>
 </div>
 
 <div class="box note">
@@ -365,7 +484,8 @@ def analyze(patterns: list[LogPattern], prompt_version: str = "v1") -> Report:
 <details class="hint">
   <summary>提示 1：DeepSeek 的 JSON 模式怎么用？</summary>
   <div class="hint-body">
-    <div class="code" data-lang="python">
+    <div class="code-tabs">
+      <div class="code" data-lang="python" data-file="json_mode.py">
 <pre>
 resp = client.chat.completions.create(
     model="deepseek-chat",
@@ -374,6 +494,40 @@ resp = client.chat.completions.create(
     temperature=0,
 )
 </pre>
+      </div>
+      <div class="code" data-lang="ts" data-file="jsonMode.ts">
+<pre>
+const resp = await client.chat.completions.create({
+  model: 'deepseek-chat',
+  messages,
+  response_format: { type: 'json_object' },
+  temperature: 0,
+});
+</pre>
+      </div>
+      <div class="code" data-lang="java" data-file="JsonMode.java">
+<pre>
+var params = ChatCompletionCreateParams.builder()
+    .model("deepseek-chat")
+    .messages(messages)
+    .responseFormat(ResponseFormatJsonObject.builder().build())
+    .temperature(0.0)
+    .build();
+var resp = client.chat().completions().create(params);
+</pre>
+      </div>
+      <div class="code" data-lang="go" data-file="json_mode.go">
+<pre>
+resp, err := client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
+	Model:       "deepseek-chat",
+	Messages:    messages,
+	Temperature: openai.Float(0),
+	ResponseFormat: openai.ChatCompletionNewParamsResponseFormatUnion{
+		OfJSONObject: &amp;shared.ResponseFormatJSONObjectParam{},
+	},
+})
+</pre>
+      </div>
     </div>
     <ul>
       <li>Prompt 中必须明确出现 “json” 这个词，并最好附带期望的 JSON 结构示例。</li>
@@ -397,7 +551,8 @@ resp = client.chat.completions.create(
 <details class="hint">
   <summary>提示 3：校验失败怎么重试？</summary>
   <div class="hint-body">
-    <div class="code" data-lang="python">
+    <div class="code-tabs">
+      <div class="code" data-lang="python" data-file="retry_validate.py">
 <pre>
 try:
     report = Report.model_validate_json(content)
@@ -409,6 +564,50 @@ except ValidationError as e:
     })
     # 再次调用模型
 </pre>
+      </div>
+      <div class="code" data-lang="ts" data-file="retryValidate.ts">
+<pre>
+const parsed = ReportSchema.safeParse(JSON.parse(content));
+if (!parsed.success) {
+  messages.push({ role: 'assistant', content });
+  messages.push({
+    role: 'user',
+    content: `你的输出不符合格式要求：\n${parsed.error.message}\n请修正后重新输出完整的 JSON。`,
+  });
+  // 再次调用模型
+}
+</pre>
+      </div>
+      <div class="code" data-lang="java" data-file="RetryValidate.java">
+<pre>
+try {
+    Report report = objectMapper.readValue(content, Report.class);
+    var violations = validator.validate(report);
+    if (!violations.isEmpty()) throw new IllegalArgumentException(violations.toString());
+} catch (Exception e) {
+    messages.add(new Message("assistant", content));
+    messages.add(new Message("user",
+        "你的输出不符合格式要求：\n" + e.getMessage() + "\n请修正后重新输出完整的 JSON。"));
+    // 再次调用模型
+}
+</pre>
+      </div>
+      <div class="code" data-lang="go" data-file="retry_validate.go">
+<pre>
+var report Report
+err := json.Unmarshal([]byte(content), &amp;report)
+if err == nil {
+	err = validate.Struct(&amp;report)
+}
+if err != nil {
+	messages = append(messages,
+		openai.AssistantMessage(content),
+		openai.UserMessage("你的输出不符合格式要求：\n"+err.Error()+"\n请修正后重新输出完整的 JSON。"),
+	)
+	// 再次调用模型
+}
+</pre>
+      </div>
     </div>
     <p>关键在于把<strong>具体的校验报错</strong>喂回给模型，而不是笼统地说“格式不对”。</p>
   </div>

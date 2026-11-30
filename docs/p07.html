@@ -223,18 +223,57 @@ code/p07_mcp/
 </pre>
 </div>
 
-<div class="code" data-lang="python" data-file="agent/mcp_bridge.py">
+<div class="code-tabs">
+  <div class="code" data-lang="python" data-file="agent/mcp_bridge.py">
 <pre>
 class MCPToolBridge:
-    async def connect(self, server_params) -> None:
+    async def connect(self, server_params) -&gt; None:
         """建立 MCP 连接并完成 initialize 握手"""
 
-    async def openai_tools(self) -> list[dict]:
+    async def openai_tools(self) -&gt; list[dict]:
         """调用 list_tools，把 inputSchema 转为 Function Calling 的 tools 格式"""
 
-    async def call(self, name: str, arguments: dict) -> str:
+    async def call(self, name: str, arguments: dict) -&gt; str:
         """转发 call_tool 并把文本结果或报错整理成字符串返回"""
 </pre>
+  </div>
+  <div class="code" data-lang="ts" data-file="agent/mcpBridge.ts">
+<pre>
+export class MCPToolBridge {
+  async connect(command: string, args: string[]): Promise&lt;void&gt; {
+    /* 通过 StdioClientTransport 连接并完成 initialize 握手 */
+  }
+  async openaiTools(): Promise&lt;OpenAI.ChatCompletionTool[]&gt; {
+    /* 调用 listTools()，把 inputSchema 映射为 Function Calling 的 parameters */
+  }
+  async call(name: string, args: Record&lt;string, unknown&gt;): Promise&lt;string&gt; {
+    /* 调用 callTool() 并拼接文本内容返回 */
+  }
+}
+</pre>
+  </div>
+  <div class="code" data-lang="java" data-file="McpToolBridge.java">
+<pre>
+public interface McpToolBridge extends AutoCloseable {
+    /** 启动子进程或建立 HTTP 连接并完成 initialize 握手 */
+    void connect();
+    /** 调用 listTools，将 inputSchema 转为 Function Calling 定义 */
+    List&lt;ChatCompletionTool&gt; openaiTools();
+    /** 调用 callTool，提取文本内容或返回可读报错 */
+    String call(String name, Map&lt;String, Object&gt; arguments);
+}
+</pre>
+  </div>
+  <div class="code" data-lang="go" data-file="agent/mcp_bridge.go">
+<pre>
+type MCPToolBridge interface {
+	Connect(ctx context.Context) error
+	OpenAITools(ctx context.Context) ([]openai.ChatCompletionToolParam, error)
+	Call(ctx context.Context, name string, args map[string]any) string
+	Close() error
+}
+</pre>
+  </div>
 </div>
 
 <h2 id="steps">5. 实现步骤（里程碑）</h2>
@@ -274,20 +313,68 @@ class MCPToolBridge:
 <details class="hint">
   <summary>提示 1：FastMCP 风格的 Server 写法</summary>
   <div class="hint-body">
-    <div class="code" data-lang="python">
+    <div class="code-tabs">
+      <div class="code" data-lang="python" data-file="server/server.py">
 <pre>
 from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("ops-tools")
 
 @mcp.tool()
-def get_disk_usage() -> str:
+def get_disk_usage() -&gt; str:
     """查看各分区的磁盘使用率。排查磁盘空间问题时使用。"""
     ...
 
 if __name__ == "__main__":
     mcp.run()   # 默认 stdio
 </pre>
+      </div>
+      <div class="code" data-lang="ts" data-file="server/server.ts">
+<pre>
+// 依赖：@modelcontextprotocol/sdk
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+
+const server = new McpServer({ name: 'ops-tools', version: '1.0.0' });
+
+server.tool('get_disk_usage', '查看各分区的磁盘使用率', {}, async () =&gt; ({
+  content: [{ type: 'text', text: runDf() }],
+}));
+
+await server.connect(new StdioServerTransport());
+</pre>
+      </div>
+      <div class="code" data-lang="java" data-file="OpsMcpServer.java">
+<pre>
+// 依赖：io.modelcontextprotocol.sdk:mcp（或 Spring AI MCP Server Starter）
+var transport = new StdioServerTransportProvider(new ObjectMapper());
+var server = McpServer.sync(transport)
+    .serverInfo("ops-tools", "1.0.0")
+    .capabilities(McpSchema.ServerCapabilities.builder().tools(true).build())
+    .tool(
+        new McpSchema.Tool("get_disk_usage", "查看各分区的磁盘使用率", "{\"type\":\"object\"}"),
+        (exchange, args) -&gt; new McpSchema.CallToolResult(runDf(), false)
+    )
+    .build();
+</pre>
+      </div>
+      <div class="code" data-lang="go" data-file="server/main.go">
+<pre>
+// 依赖：github.com/modelcontextprotocol/go-sdk/mcp（导入路径以所用版本文档为准）
+server := mcp.NewServer(&amp;mcp.Implementation{Name: "ops-tools", Version: "1.0.0"}, nil)
+
+mcp.AddTool(server, &amp;mcp.Tool{
+	Name:        "get_disk_usage",
+	Description: "查看各分区的磁盘使用率。排查磁盘空间问题时使用。",
+}, func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+	return &amp;mcp.CallToolResult{
+		Content: []mcp.Content{&amp;mcp.TextContent{Text: runDf()}},
+	}, nil, nil
+})
+
+_ = server.Run(ctx, &amp;mcp.StdioTransport{})
+</pre>
+      </div>
     </div>
     <p>Resource 用 <code>@mcp.resource("runbook://{name}")</code>，Prompt 用 <code>@mcp.prompt()</code>。SDK 更新较快，导入路径请以你所装版本的官方文档为准。</p>
   </div>
@@ -322,7 +409,8 @@ if __name__ == "__main__":
 <details class="hint">
   <summary>提示 4：MCP Client 异步调用骨架</summary>
   <div class="hint-body">
-    <div class="code" data-lang="python">
+    <div class="code-tabs">
+      <div class="code" data-lang="python" data-file="agent/client.py">
 <pre>
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -334,6 +422,46 @@ async with stdio_client(params) as (read, write):
         tools = await session.list_tools()
         result = await session.call_tool("get_disk_usage", {})
 </pre>
+      </div>
+      <div class="code" data-lang="ts" data-file="agent/client.ts">
+<pre>
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const transport = new StdioClientTransport({ command: 'node', args: ['dist/server.js'] });
+const client = new Client({ name: 'ops-agent', version: '1.0.0' });
+await client.connect(transport);
+
+const { tools } = await client.listTools();
+const result = await client.callTool({ name: 'get_disk_usage', arguments: {} });
+</pre>
+      </div>
+      <div class="code" data-lang="java" data-file="OpsMcpClient.java">
+<pre>
+var params = ServerParameters.builder("java").args("-jar", "ops-mcp-server.jar").build();
+var client = McpClient.sync(new StdioClientTransport(params)).build();
+client.initialize();
+
+var tools = client.listTools().tools();
+var result = client.callTool(new McpSchema.CallToolRequest("get_disk_usage", Map.of()));
+client.closeGracefully();
+</pre>
+      </div>
+      <div class="code" data-lang="go" data-file="agent/client.go">
+<pre>
+client := mcp.NewClient(&amp;mcp.Implementation{Name: "ops-agent", Version: "1.0.0"}, nil)
+transport := &amp;mcp.CommandTransport{Command: exec.Command("./ops-mcp-server")}
+
+session, err := client.Connect(ctx, transport, nil)
+if err != nil {
+	log.Fatal(err)
+}
+defer session.Close()
+
+tools, _ := session.ListTools(ctx, nil)
+result, _ := session.CallTool(ctx, &amp;mcp.CallToolParams{Name: "get_disk_usage"})
+</pre>
+      </div>
     </div>
     <p>每个工具对象都有 <code>name</code>、<code>description</code>、<code>inputSchema</code>，其中 <code>inputSchema</code> 正好直接映射到 OpenAI Function Calling 的 <code>parameters</code>。因为 MCP SDK 是异步的，顺手把 P03 Agent 也升级成异步最干净。</p>
   </div>

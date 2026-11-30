@@ -22,11 +22,11 @@
   </p>
   <p style="margin-top:14px">
     <span class="pill accent">先用起来，再搞懂它</span>
-    <span class="pill">Python 3.11+</span>
+    <span class="pill green">支持 Python / JS·TS / Java / Go 一键切换</span>
     <span class="pill">DeepSeek / 兼容 API</span>
     <span class="pill">Agent &amp; Function Calling</span>
     <span class="pill">RAG &amp; Chroma</span>
-    <span class="pill">FastAPI &amp; SSE</span>
+    <span class="pill">Web &amp; SSE</span>
     <span class="pill">Ollama / vLLM</span>
     <span class="pill">MCP</span>
   </p>
@@ -147,18 +147,31 @@
 </table>
 </div>
 
-<h2 id="stack">四、全系列统一技术选型</h2>
+<h2 id="stack">四、多语言技术选型对照</h2>
+
+<p>
+  所有项目中的代码骨架与提示示例，均提供 <strong>Python / JS·TS / Java / Go</strong> 四种语言等价实现。
+  你可以在<strong>左侧导航栏顶部</strong>或任意代码块的标签栏切换语言，全站自动同步并记忆你的偏好。
+</p>
 
 <div class="tw">
 <table>
-  <tr><th>类别</th><th>选型</th><th>说明</th></tr>
-  <tr><td>编程语言</td><td><code>Python 3.11+</code></td><td>AI 生态最完善，资料和 SDK 都是第一梯队</td></tr>
-  <tr><td>环境管理</td><td><a href="https://docs.astral.sh/uv/" target="_blank" rel="noopener">uv</a></td><td>比 <code>pip + venv</code> 快得多，体验类似 Node.js 的 npm</td></tr>
-  <tr><td>对话模型</td><td>DeepSeek API（主力）<br>通义千问 / 智谱（备选）</td><td>均兼容 OpenAI 接口格式，统一用 <code>openai</code> Python SDK 调用，切模型只需改配置</td></tr>
-  <tr><td>Embedding</td><td>本地 <code>BAAI/bge-small-zh-v1.5</code>（免费）<br>或通义 <code>text-embedding-v3</code></td><td>DeepSeek 不提供 Embedding 接口；本地小模型用 CPU 就能流畅运行</td></tr>
-  <tr><td>向量数据库</td><td>Chroma（入门）→ 可选 Qdrant / pgvector</td><td>Chroma 嵌入式运行，像 SQLite 一样无需单独起服务</td></tr>
-  <tr><td>Web 框架</td><td>FastAPI</td><td>原生支持异步与 SSE 流式，自带 OpenAPI 文档</td></tr>
-  <tr><td>本地推理</td><td>Ollama（纯 CPU 可跑）<br>vLLM（需要 NVIDIA 显卡）</td><td>两者都提供 OpenAI 兼容端点，可无缝接入前面写的项目</td></tr>
+  <tr><th>能力模块</th><th>Python（默认主线）</th><th>JS / TS（Node 20+）</th><th>Java（Java 21+）</th><th>Go（Go 1.22+）</th></tr>
+  <tr><td>大模型 SDK</td><td><code>openai</code></td><td><code>openai</code> (npm)</td><td><code>openai-java</code></td><td><code>openai-go</code></td></tr>
+  <tr><td>Schema 校验</td><td><code>pydantic</code></td><td><code>zod</code></td><td>Jackson + Bean Validation</td><td><code>encoding/json</code> + <code>validator</code></td></tr>
+  <tr><td>向量检索</td><td><code>chromadb</code> + <code>sentence-transformers</code></td><td><code>chromadb</code> + Embedding API</td><td>Chroma REST / LangChain4j</td><td><code>chroma-go</code> + Embedding API</td></tr>
+  <tr><td>异步 Web &amp; SSE</td><td>FastAPI + <code>StreamingResponse</code></td><td>Hono / Express + <code>streamSSE</code></td><td>Spring Boot <code>SseEmitter</code> / WebFlux</td><td><code>net/http</code> + <code>http.Flusher</code></td></tr>
+  <tr><td>并发控制</td><td><code>asyncio.Semaphore</code></td><td><code>p-limit</code> / Promise 队列</td><td>虚拟线程 + <code>Semaphore</code></td><td>goroutine + channel 信号量</td></tr>
+  <tr><td>MCP SDK</td><td><code>mcp</code> (FastMCP)</td><td><code>@modelcontextprotocol/sdk</code></td><td><code>io.modelcontextprotocol.sdk</code></td><td><code>modelcontextprotocol/go-sdk</code></td></tr>
+</table>
+</div>
+
+<div class="tw">
+<table>
+  <tr><th>共享基础设施</th><th>选型</th><th>说明</th></tr>
+  <tr><td>对话模型 API</td><td>DeepSeek API（主力）<br>通义千问 / 智谱（备选）</td><td>均兼容 OpenAI 接口格式，四种语言统一用各自的 OpenAI 官方 SDK，切模型只需改 <code>base_url</code></td></tr>
+  <tr><td>Embedding</td><td>本地 <code>BAAI/bge-small-zh-v1.5</code><br>或通义 <code>text-embedding-v3</code> / Ollama</td><td>DeepSeek 不提供 Embedding 接口；非 Python 语言推荐直接调 Ollama 或云端 OpenAI 兼容 Embedding API</td></tr>
+  <tr><td>本地推理</td><td>Ollama（纯 CPU 可跑）<br>vLLM（需要 NVIDIA 显卡）</td><td>两者都提供 OpenAI 兼容端点，四个语言的项目改个环境变量就能接入</td></tr>
 </table>
 </div>
 
