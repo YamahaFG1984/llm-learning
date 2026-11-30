@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P07 · MCP 工具服务器 — 后端工程师的大模型实战路线</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-project="7">
+<div id="app">
+<aside id="sidebar"></aside>
+<main>
+
+<span class="chapter-eyebrow">阶段三 · 工程与基础设施 · P07</span>
+<h1>MCP 工具服务器</h1>
+<div class="meta-row">
+  <span class="pill accent">难度 ⭐⭐⭐</span>
+  <span class="pill">建议用时：1 周</span>
+  <span class="pill blue">老本行：写接口 / 写服务</span>
+</div>
+<p class="lede">
+  把 P03 的运维工具和 P04 的知识库检索封装成一个标准的 <strong>MCP Server</strong>。
+  从此以后，无论是主流 AI 编程工具、桌面聊天客户端，还是你自己写的 Agent，都能像插 U 盘一样即插即用你的全部工具，再也不用为每个应用写一遍重复的适配代码。
+</p>
+
+<div class="goals">
+  <h4>你将学到 <span class="progress-pill" id="p07-learn-prog"></span></h4>
+  <ul class="checklist" data-progress="p07-learn-prog">
+    <li>MCP（Model Context Protocol）解决什么痛点：把 M×N 适配变成 M+N</li>
+    <li>彻底分清 <strong>MCP</strong> 和 <strong>Function Calling</strong> 的层次与配合方式</li>
+    <li>MCP 的三个角色（Host / Client / Server）和三类能力（Tools / Resources / Prompts）</li>
+    <li>两种传输协议：<code>stdio</code> 与 <code>Streamable HTTP</code></li>
+    <li>用官方 Python SDK 写 MCP Server，并用 MCP Inspector 调试</li>
+    <li>改造 P03 Agent 成为 MCP Client，实现<strong>工具动态发现</strong></li>
+    <li>MCP 生态下的安全边界与权限思考</li>
+  </ul>
+</div>
+
+<div id="chapter-toc"></div>
+
+<h2 id="goal">1. 项目目标</h2>
+
+<figure>
+<svg class="dgm" viewBox="0 0 760 200" role="img" aria-label="多个 AI 应用通过标准 MCP 协议统一连接你的 MCP Server">
+  <rect class="bx-d" x="20" y="16" width="240" height="168" rx="10"/>
+  <text class="ttl on-b" x="36" y="38">各种 AI 应用（Host）</text>
+
+  <rect class="bx-b" x="36" y="52" width="208" height="34" rx="7"/>
+  <text class="lbl on-b" x="140" y="73" text-anchor="middle">AI 编程工具（Cursor 等）</text>
+
+  <rect class="bx-b" x="36" y="96" width="208" height="34" rx="7"/>
+  <text class="lbl on-b" x="140" y="117" text-anchor="middle">桌面客户端（Claude / Cherry）</text>
+
+  <rect class="bx-b" x="36" y="140" width="208" height="34" rx="7"/>
+  <text class="lbl on-b" x="140" y="161" text-anchor="middle">你改造后的 P03 Agent</text>
+
+  <!-- 中间标准协议 -->
+  <path class="ln-a" d="M246 69 L454 96" marker-end="url(#ar-a)"/>
+  <path class="ln-a" d="M246 113 L454 102" marker-end="url(#ar-a)"/>
+  <path class="ln-a" d="M246 157 L454 110" marker-end="url(#ar-a)"/>
+
+  <rect class="bx-a" x="308" y="84" width="106" height="32" rx="16"/>
+  <text class="ttl on-a" x="361" y="105" text-anchor="middle">MCP 协议</text>
+
+  <!-- 右侧 Server -->
+  <rect class="bx-g" x="460" y="16" width="280" height="168" rx="10"/>
+  <text class="ttl on-g" x="476" y="38">你的 MCP Server（统一复用）</text>
+
+  <rect class="bx" x="476" y="52" width="248" height="34" rx="7"/>
+  <text class="lbl" x="600" y="73" text-anchor="middle">Tools：P03 运维工具 + P04 检索</text>
+
+  <rect class="bx" x="476" y="96" width="248" height="34" rx="7"/>
+  <text class="lbl" x="600" y="117" text-anchor="middle">Resources：runbook://{name}</text>
+
+  <rect class="bx" x="476" y="140" width="248" height="34" rx="7"/>
+  <text class="lbl" x="600" y="161" text-anchor="middle">Prompts：故障排查标准模板</text>
+</svg>
+<figcaption>图 7-1　MCP 就是 AI 应用的“USB 接口”：工具写一次，所有兼容应用直接可用</figcaption>
+</figure>
+
+<h2 id="background">2. 背景知识</h2>
+
+<h3>2.1 MCP 和 Function Calling 到底是什么关系？</h3>
+<p>初学者最容易混淆这两个概念，其实它们处于完全不同的通信层次：</p>
+
+<div class="vs">
+  <div class="old">
+    <div class="h">Function Calling（模型的能力）</div>
+    <div class="b">
+      <p><strong>发生在：</strong>你的程序 ↔ 大模型 API 之间。</p>
+      <p><strong>本质：</strong>模型学会了输出“我想调某个函数、传这些参数”的结构化 JSON。</p>
+      <p><strong>类比：</strong>员工会按格式填工单。</p>
+    </div>
+  </div>
+  <div class="new">
+    <div class="h">MCP（应用间的通信协议）</div>
+    <div class="b">
+      <p><strong>发生在：</strong>AI 应用（Client）↔ 工具服务（Server）之间。</p>
+      <p><strong>本质：</strong>基于 JSON-RPC 2.0，统一规定工具如何被发现、如何被调用、如何返回结果。</p>
+      <p><strong>类比：</strong>公司统一了工单系统的接口规范（类似 LSP / ODBC）。</p>
+    </div>
+  </div>
+</div>
+
+<p>两者在运行时的完整配合流程如下：</p>
+
+<figure>
+<svg class="dgm" viewBox="0 0 760 270" role="img" aria-label="大模型、MCP Client 和 MCP Server 之间的完整调用时序">
+  <rect class="bx-b" x="40" y="14" width="140" height="36" rx="8"/>
+  <text class="ttl on-b" x="110" y="37" text-anchor="middle">大模型 API</text>
+  <path class="ln-d" d="M110 50 V256"/>
+
+  <rect class="bx-a" x="300" y="14" width="160" height="36" rx="8"/>
+  <text class="ttl on-a" x="380" y="37" text-anchor="middle">Agent (MCP Client)</text>
+  <path class="ln-d" d="M380 50 V256"/>
+
+  <rect class="bx-g" x="580" y="14" width="140" height="36" rx="8"/>
+  <text class="ttl on-g" x="650" y="37" text-anchor="middle">MCP Server</text>
+  <path class="ln-d" d="M650 50 V256"/>
+
+  <path class="ln-g" d="M384 78 H646" marker-end="url(#ar-g)"/>
+  <text class="mono sm on-g" x="515" y="71" text-anchor="middle">1. initialize + tools/list</text>
+
+  <path class="ln-g" d="M646 104 H384" marker-end="url(#ar-g)"/>
+  <text class="sm" x="515" y="97" text-anchor="middle">返回工具名称、描述、inputSchema</text>
+
+  <path class="ln-b" d="M376 134 H114" marker-end="url(#ar-b)"/>
+  <text class="sm on-b" x="245" y="127" text-anchor="middle">2. 转成 Function Calling 格式发给模型</text>
+
+  <path class="ln-a" d="M114 160 H376" marker-end="url(#ar-a)"/>
+  <text class="mono sm on-a" x="245" y="153" text-anchor="middle">3. tool_calls: check_service_status</text>
+
+  <path class="ln-g" d="M384 188 H646" marker-end="url(#ar-g)"/>
+  <text class="mono sm on-g" x="515" y="181" text-anchor="middle">4. tools/call 转发执行</text>
+
+  <path class="ln-g" d="M646 212 H384" marker-end="url(#ar-g)"/>
+  <text class="sm" x="515" y="205" text-anchor="middle">返回执行结果</text>
+
+  <path class="ln-b" d="M376 238 H114" marker-end="url(#ar-b)"/>
+  <text class="sm" x="245" y="231" text-anchor="middle">5. 回传 tool 结果 → 模型给出最终回答</text>
+</svg>
+<figcaption>图 7-2　Agent 身兼两职：对大模型说 Function Calling，对工具服务说 MCP</figcaption>
+</figure>
+
+<h3>2.2 角色、三类能力与两种传输</h3>
+
+<div class="tw">
+<table>
+  <tr><th>能力类型</th><th>谁决定何时使用</th><th>典型例子</th></tr>
+  <tr><td><strong>Tools</strong></td><td>由<strong>模型</strong>自主决定调用</td><td>查服务状态、读日志、检索知识库</td></tr>
+  <tr><td><strong>Resources</strong></td><td>由<strong>应用或用户</strong>选取作为上下文</td><td>runbook 文档内容、配置文件</td></tr>
+  <tr><td><strong>Prompts</strong></td><td>由<strong>用户</strong>手动触发的预设模板</td><td>“故障排查”结构化引导模板</td></tr>
+</table>
+</div>
+
+<div class="tw">
+<table>
+  <tr><th>传输方式</th><th>工作机制</th><th>适用场景</th></tr>
+  <tr><td><code>stdio</code></td><td>Host 把 Server 作为子进程拉起，通过标准输入输出交换 JSON-RPC 消息</td><td>本地工具、个人开发</td></tr>
+  <tr><td><code>Streamable HTTP</code></td><td>Server 作为独立 HTTP 服务监听端口</td><td>远程部署、全团队共享</td></tr>
+</table>
+</div>
+
+<div class="box warn">
+  <div class="t">&#9888; stdio 模式头号大坑：千万别在 Server 里 <code>print()</code>！</div>
+  <p>
+    在 <code>stdio</code> 模式下，<code>stdout</code> 是 MCP 的协议通道。你在代码里随手打一句 <code>print("debug")</code>，
+    就会立刻把 JSON-RPC 帧弄坏导致连接失败。调试日志一律写到 <code>sys.stderr</code> 或文件里！
+  </p>
+</div>
+
+<h2 id="requirements">3. 需求说明</h2>
+
+<h3><span class="req-tier must">必做</span> Server + 调试 + Client 全打通</h3>
+<ol>
+  <li>
+    <strong>用官方 Python SDK 写 MCP Server</strong>，提供三类能力：
+    <ul>
+      <li><strong>Tools</strong>：复用 P03 的 5 个只读运维工具（含安全校验）+ 复用 P04 的 <code>search_docs(query, k)</code>。</li>
+      <li><strong>Resources</strong>：支持通过 URI <code>runbook://{name}</code> 读取对应 runbook，外加一个列出所有 runbook 的资源。</li>
+      <li><strong>Prompts</strong>：实现一个“故障排查”提示模板，接收故障现象参数，生成步骤化的排查引导词。</li>
+    </ul>
+  </li>
+  <li><strong>stdio 传输</strong>运行稳定，无 stdout 污染。</li>
+  <li><strong>使用 MCP Inspector 调试</strong>：能看到全部 Tools / Resources / Prompts，并能逐个手动调用验证。</li>
+  <li><strong>接入一个现成 Host</strong>：任选支持 MCP 的客户端配置你的 Server，在对话中让模型真实调用你的运维工具并截图。</li>
+  <li>
+    <strong>改造 P03 Agent 成为 MCP Client</strong>：
+    <ul>
+      <li>启动时连接你的 MCP Server，调用 <code>list_tools</code> 动态获取工具；</li>
+      <li>将 MCP 工具定义转换为 Function Calling 的 <code>tools</code> 格式；</li>
+      <li><strong>Agent 代码中彻底删除硬编码的工具列表</strong>，新增工具无需修改 Agent 代码。</li>
+    </ul>
+  </li>
+</ol>
+
+<h3><span class="req-tier opt">选做</span> 远程部署与权限</h3>
+<ol>
+  <li><strong>Streamable HTTP 传输</strong>：以独立 HTTP 服务运行，Agent 通过网络连接。</li>
+  <li><strong>Token 鉴权</strong>：HTTP 模式下校验客户端 Bearer Token。</li>
+  <li><strong>工具分级暴露</strong>：危险写操作默认关闭，只有显式传入启动参数才注册暴露。</li>
+</ol>
+
+<h3><span class="req-tier chal">挑战</span> 多 Server 与协议深潜</h3>
+<ol>
+  <li><strong>同时连接多个 MCP Server</strong>：让 Agent 同时接入你的 Server 和一个社区现成 Server（如 filesystem / git / postgres），并解决工具重名冲突。</li>
+  <li><strong>Docker 化</strong>：将 HTTP 版 MCP Server 打包进镜像，与 P05 编排在一起。</li>
+  <li><strong>抓包读协议</strong>：在 Inspector 中查看原始 JSON-RPC 消息，对照规范理解 <code>initialize</code>、<code>tools/list</code>、<code>tools/call</code>。</li>
+</ol>
+
+<h2 id="architecture">4. 架构设计</h2>
+
+<div class="code" data-lang="text" data-file="目录结构">
+<pre>
+code/p07_mcp/
+├── server/
+│   ├── server.py               # 注册 Tools / Resources / Prompts
+│   └── runbooks/               # 几篇示例 Markdown runbook
+├── agent/
+│   ├── agent.py                # 改造后的异步 Agent 循环
+│   └── mcp_bridge.py           # MCP 工具与 Function Calling 互转桥接
+└── host_config_example.json    # 接入现成客户端的配置示例
+</pre>
+</div>
+
+<div class="code" data-lang="python" data-file="agent/mcp_bridge.py">
+<pre>
+class MCPToolBridge:
+    async def connect(self, server_params) -> None:
+        """建立 MCP 连接并完成 initialize 握手"""
+
+    async def openai_tools(self) -> list[dict]:
+        """调用 list_tools，把 inputSchema 转为 Function Calling 的 tools 格式"""
+
+    async def call(self, name: str, arguments: dict) -> str:
+        """转发 call_tool 并把文本结果或报错整理成字符串返回"""
+</pre>
+</div>
+
+<h2 id="steps">5. 实现步骤（里程碑）</h2>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M1</span> Hello MCP</span><span class="m-time">约 1 小时</span></div>
+  <p>用官方 SDK 写一个只含 <code>add(a, b)</code> 的极简 Server，用 MCP Inspector 连上去调用。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>在 Inspector 看到自动从函数签名和 docstring 生成的参数 Schema 并调用成功（回想 P03 挑战 1！）。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M2</span> 迁移 P03 运维工具 + P04 知识库检索</span><span class="m-time">约 3 小时</span></div>
+  <p>整理可复用的模块导入路径，把 6 个工具注册到 Server 中。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>Inspector 全部调用成功；传入 <code>"nginx; rm -rf /"</code> 依然被 P03 的安全校验拦截。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M3</span> 实现 Resources 和 Prompts</span><span class="m-time">约 2 小时</span></div>
+  <p>准备 3～5 篇常见故障 runbook，注册资源 URI 与排查 Prompt 模板。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>Inspector 可列出 runbook、读取指定文档、并渲染出排查提示模板。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M4</span> 接入现成 Host 验证</span><span class="m-time">约 1 小时</span></div>
+  <p>配置一个你日常使用的支持 MCP 的客户端，用自然语言提问“帮我查下磁盘空间”。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>客户端成功触发你的工具并返回真实结果，截图留存。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M5</span> 改造 Agent 为 MCP Client</span><span class="m-time">约 3 小时</span></div>
+  <p>实现 <code>MCPToolBridge</code>，让 P03 的 Agent 彻底去掉写死的工具注册。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>在 Server 端新加一个工具（如 <code>get_uptime</code>），<strong>Agent 代码一行不改</strong>，重启即可直接调用！</div>
+</div>
+
+<h2 id="hints">6. 提示（卡住 15～30 分钟再展开）</h2>
+
+<details class="hint">
+  <summary>提示 1：FastMCP 风格的 Server 写法</summary>
+  <div class="hint-body">
+    <div class="code" data-lang="python">
+<pre>
+from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("ops-tools")
+
+@mcp.tool()
+def get_disk_usage() -> str:
+    """查看各分区的磁盘使用率。排查磁盘空间问题时使用。"""
+    ...
+
+if __name__ == "__main__":
+    mcp.run()   # 默认 stdio
+</pre>
+    </div>
+    <p>Resource 用 <code>@mcp.resource("runbook://{name}")</code>，Prompt 用 <code>@mcp.prompt()</code>。SDK 更新较快，导入路径请以你所装版本的官方文档为准。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 2：启动 MCP Inspector</summary>
+  <div class="hint-body">
+    <p>本机有 Node.js 时直接跑 <code>npx @modelcontextprotocol/inspector</code>，在打开的网页里填启动命令；或安装 CLI 扩展后用 <code>mcp dev server.py</code>。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 3：现成 Host 的配置格式</summary>
+  <div class="hint-body">
+    <div class="code" data-lang="json">
+<pre>
+{
+  "mcpServers": {
+    "ops-tools": {
+      "command": "uv",
+      "args": ["--directory", "/绝对路径/code/p07_mcp/server", "run", "server.py"]
+    }
+  }
+}
+</pre>
+    </div>
+    <p>务必写<strong>绝对路径</strong>，因为 Host 拉起子进程时的工作目录不可预测。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 4：MCP Client 异步调用骨架</summary>
+  <div class="hint-body">
+    <div class="code" data-lang="python">
+<pre>
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+params = StdioServerParameters(command="uv", args=["run", "server.py"])
+async with stdio_client(params) as (read, write):
+    async with ClientSession(read, write) as session:
+        await session.initialize()
+        tools = await session.list_tools()
+        result = await session.call_tool("get_disk_usage", {})
+</pre>
+    </div>
+    <p>每个工具对象都有 <code>name</code>、<code>description</code>、<code>inputSchema</code>，其中 <code>inputSchema</code> 正好直接映射到 OpenAI Function Calling 的 <code>parameters</code>。因为 MCP SDK 是异步的，顺手把 P03 Agent 也升级成异步最干净。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 5：解析 call_tool 返回结果</summary>
+  <div class="hint-body">
+    <p>返回对象的 <code>content</code> 是一个列表（含文本或图片块），另带 <code>isError</code> 标记。拼接所有文本块返回给模型即可；出错时同样返回错误描述而非让 Agent 崩溃。</p>
+  </div>
+</details>
+
+<h2 id="pitfalls">7. 常见坑</h2>
+
+<div class="tw">
+<table>
+  <tr><th>现象</th><th>原因与排查</th></tr>
+  <tr><td>Host 连不上 Server 或报 JSON 解析错误</td><td>Server 里有 <code>print()</code> 输出到了 stdout，破坏了 stdio 协议</td></tr>
+  <tr><td>Host 看不到你的工具</td><td>配置文件用了相对路径、JSON 格式有误，或改完配置忘了重启 Host</td></tr>
+  <tr><td>Inspector 里好好的，Host 里调用失败</td><td>Host 启动子进程的环境变量或工作目录不同（比如读不到 <code>.env</code> 或相对路径的 Chroma 目录）</td></tr>
+  <tr><td>模型不爱调用你的工具</td><td>函数 docstring 写得太敷衍，模型不知道何时该用</td></tr>
+  <tr><td>多 Server 工具重名冲突</td><td>给每个 Server 分配命名空间前缀（如 <code>ops__get_disk_usage</code>）</td></tr>
+</table>
+</div>
+
+<h2 id="acceptance">8. 验收标准</h2>
+
+<div class="goals">
+  <h4>完工自查清单 <span class="progress-pill" id="p07-acc-prog"></span></h4>
+  <ul class="checklist" data-progress="p07-acc-prog">
+    <li>所有“必做”需求全部完成</li>
+    <li>留有在现成 Host 中成功调用你工具的截图</li>
+    <li>Agent 代码中无任何硬编码工具；Server 新增工具后 Agent 零改动即可发现调用</li>
+    <li>P03 的安全测试用例在 MCP 版本下依然全部通过</li>
+    <li>能用自己的话讲清：<strong>MCP 与 Function Calling 的区别与配合关系</strong></li>
+    <li>能清晰区分 Tools、Resources、Prompts 各自的适用场景</li>
+    <li>在 <code>LEARNING_LOG.md</code> 写了复盘</li>
+  </ul>
+</div>
+
+<h2 id="thinking">9. 扩展思考</h2>
+
+<div class="exercise">
+  <h3>没有标准答案的深度思考</h3>
+  <ol>
+    <li>在网上随便装一个社区 MCP Server 到自己电脑上，存在哪些安全隐患？（提示：它以你的本地权限运行；且它返回的工具 description 本身也可能暗藏 Prompt 注入！）</li>
+    <li>一个远程 MCP Server 服务全公司时，如何实现“不同角色看到和能调用的工具不同”？</li>
+    <li>“查看 nginx 配置文件”应该设计成 Tool 还是 Resource？说说你的理由。</li>
+    <li>接了十几个 MCP Server 后工具总数突破上百个，模型容易选错且 token 激增，你会如何设计工具发现或路由层？</li>
+    <li>有了 MCP 之后，P05 里的传统 HTTP REST API 还有存在价值吗？它们分别面向谁？</li>
+  </ol>
+</div>
+
+<h2 id="refs">10. 参考资料</h2>
+
+<ul>
+  <li><a href="https://modelcontextprotocol.io/" target="_blank" rel="noopener">MCP 官方网站</a>（Introduction、Core Architecture、Server/Client Quickstart）</li>
+  <li><a href="https://github.com/modelcontextprotocol/python-sdk" target="_blank" rel="noopener">MCP Python SDK</a> &amp; <a href="https://github.com/modelcontextprotocol/inspector" target="_blank" rel="noopener">MCP Inspector</a></li>
+  <li><a href="https://github.com/modelcontextprotocol/servers" target="_blank" rel="noopener">官方及社区 MCP Server 合集</a></li>
+  <li><strong>《图解大模型》</strong>：MCP 较新，书中尚未覆盖，以官方文档为准。</li>
+</ul>
+
+<div id="pager"></div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

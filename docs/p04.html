@@ -1,0 +1,525 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P04 · 文档问答 RAG — 后端工程师的大模型实战路线</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-project="4">
+<div id="app">
+<aside id="sidebar"></aside>
+<main>
+
+<span class="chapter-eyebrow">阶段二 · 搭 AI 应用 · P04</span>
+<h1>文档问答 RAG</h1>
+<div class="meta-row">
+  <span class="pill accent">难度 ⭐⭐⭐</span>
+  <span class="pill">建议用时：2 周</span>
+  <span class="pill blue">老本行：数据库 / 索引思维</span>
+</div>
+<p class="lede">
+  做一个真正可靠的“技术文档问答助手”：把一批文档喂给它，用自然语言提问，它根据文档作答并<strong>准确注明出处</strong>，查不到就老老实实说不知道。
+  RAG（检索增强生成）是目前企业落地最广的大模型形态，而做好它的核心，恰恰是你熟悉的<strong>索引、检索与评测</strong>。
+</p>
+
+<div class="goals">
+  <h4>你将学到 <span class="progress-pill" id="p04-learn-prog"></span></h4>
+  <ul class="checklist" data-progress="p04-learn-prog">
+    <li>为什么需要 RAG：模型不知道你的私有数据，且知识有截止日期</li>
+    <li>Embedding（向量化）的直觉，以及语义检索与关键词检索的差异</li>
+    <li>向量数据库（Chroma）的嵌入式用法与元数据过滤</li>
+    <li>文档切块（Chunking）策略及其对检索质量的巨大影响</li>
+    <li>组装带引用溯源的 Prompt，并在低相关度时主动拒答</li>
+    <li><strong>RAG 量化评测</strong>：检索指标 Hit@K / MRR 与 LLM-as-judge</li>
+    <li>混合检索（BM25 + 向量 + RRF）、重排序（Rerank）等进阶手段</li>
+  </ul>
+</div>
+
+<div id="chapter-toc"></div>
+
+<h2 id="goal">1. 项目目标</h2>
+
+<div class="code" data-lang="text" data-file="终端效果预览">
+<pre>
+$ uv run ask.py "nginx 怎么配置 upstream 的健康检查？"
+
+🔍 检索到 4 个相关片段（耗时 0.12s）
+🤖 nginx 开源版本身只支持被动健康检查，通过 server 指令的
+   max_fails 和 fail_timeout 参数实现 [1]。例如：……
+   如果需要主动健康检查，可以使用 nginx Plus 的 health_check
+   指令 [2]，或者第三方模块……
+
+📚 来源：
+  [1] nginx/http_upstream_module.md § server（相似度 0.82）
+  [2] nginx/http_upstream_hc_module.md § health_check（相似度 0.77）
+</pre>
+</div>
+
+<h2 id="background">2. 背景知识</h2>
+
+<h3>2.1 为什么选 RAG 而不是微调？</h3>
+
+<div class="vs">
+  <div class="old">
+    <div class="h">微调（Fine-tuning）· 闭卷考试</div>
+    <div class="b">
+      <p>像让员工去脱产培训，把公司文档硬背进脑子里。</p>
+      <p>需要准备训练数据、需要 GPU；文档一更新就过时，而且无法准确注明出处。</p>
+    </div>
+  </div>
+  <div class="new">
+    <div class="h">RAG（检索增强生成）· 开卷考试</div>
+    <div class="b">
+      <p>回答前先去文档库翻出相关段落，和问题一起发给模型阅读作答。</p>
+      <p><strong>便宜、文档随时更新、可溯源、无需 GPU</strong>——绝大多数“让模型懂我的数据”的需求，RAG 都是首选。</p>
+    </div>
+  </div>
+</div>
+
+<h3>2.2 RAG 的两条流水线</h3>
+
+<figure>
+<svg class="dgm" viewBox="0 0 760 245" role="img" aria-label="RAG 的离线建索引流水线和在线问答流水线">
+  <!-- 离线区 -->
+  <rect class="bx-d" x="14" y="14" width="732" height="92" rx="10"/>
+  <text class="ttl on-b" x="28" y="36">离线流水线 · 建索引（类似搜索系统建倒排索引）</text>
+
+  <rect class="bx" x="28" y="48" width="94" height="44" rx="7"/>
+  <text class="lbl" x="75" y="74" text-anchor="middle">技术文档</text>
+  <path class="ln" d="M124 70 H154" marker-end="url(#ar)"/>
+
+  <rect class="bx-b" x="158" y="48" width="110" height="44" rx="7"/>
+  <text class="lbl on-b" x="213" y="74" text-anchor="middle">加载与清洗</text>
+  <path class="ln" d="M270 70 H300" marker-end="url(#ar)"/>
+
+  <rect class="bx-b" x="304" y="48" width="110" height="44" rx="7"/>
+  <text class="lbl on-b" x="359" y="74" text-anchor="middle">切块 Chunking</text>
+  <path class="ln" d="M416 70 H446" marker-end="url(#ar)"/>
+
+  <rect class="bx-p" x="450" y="48" width="116" height="44" rx="7"/>
+  <text class="lbl on-p" x="508" y="74" text-anchor="middle">Embedding 向量化</text>
+  <path class="ln-g" d="M568 70 H598" marker-end="url(#ar-g)"/>
+
+  <rect class="bx-g" x="602" y="48" width="128" height="44" rx="14"/>
+  <text class="ttl on-g" x="666" y="74" text-anchor="middle">Chroma 向量库</text>
+
+  <!-- 向量库向下供检索 -->
+  <path class="ln-g" d="M666 94 V120 H359 V162" marker-end="url(#ar-g)"/>
+
+  <!-- 在线区 -->
+  <rect class="bx-d" x="14" y="132" width="732" height="98" rx="10"/>
+  <text class="ttl on-a" x="28" y="154">在线流水线 · 实时问答</text>
+
+  <rect class="bx" x="28" y="168" width="96" height="46" rx="7"/>
+  <text class="lbl" x="76" y="195" text-anchor="middle">用户问题</text>
+  <path class="ln" d="M126 191 H154" marker-end="url(#ar)"/>
+
+  <rect class="bx-p" x="158" y="168" width="116" height="46" rx="7"/>
+  <text class="lbl on-p" x="216" y="195" text-anchor="middle">问题向量化</text>
+  <path class="ln" d="M276 191 H300" marker-end="url(#ar)"/>
+
+  <rect class="bx-g" x="304" y="168" width="110" height="46" rx="7"/>
+  <text class="lbl on-g" x="359" y="195" text-anchor="middle">检索 Top-K</text>
+  <path class="ln-a" d="M416 191 H446" marker-end="url(#ar-a)"/>
+
+  <rect class="bx-a" x="450" y="168" width="126" height="46" rx="7"/>
+  <text class="lbl on-a" x="513" y="195" text-anchor="middle">组装 Prompt + LLM</text>
+  <path class="ln-a" d="M578 191 H602" marker-end="url(#ar-a)"/>
+
+  <rect class="bx-a" x="606" y="168" width="124" height="46" rx="7"/>
+  <text class="ttl on-a" x="668" y="195" text-anchor="middle">带引用的回答</text>
+</svg>
+<figcaption>图 4-1　和传统搜索系统极其相似，只是最后一步交给大模型读完再组织答案</figcaption>
+</figure>
+
+<h3>2.3 Embedding：把文字变成“语义坐标”</h3>
+<p>
+  Embedding 模型把一段文本映射成固定长度的浮点数数组（例如 512 维向量）。把它想象成文字在语义空间中的<strong>坐标</strong>：
+</p>
+<ul>
+  <li>“服务器内存不足”和“机器 OOM 了”字面几乎不重合，但坐标非常接近。</li>
+  <li>“服务器内存不足”和“今天天气不错”坐标相距极远。</li>
+</ul>
+<p>两个向量的接近程度用<strong>余弦相似度</strong>衡量（大致在 -1 到 1 之间，越大越相近）。具体实验留到 <a href="p08.html">P08</a> 亲手可视化。</p>
+
+<div class="tw">
+<table>
+  <tr><th>维度</th><th>关键词检索（如 ES 的 BM25）</th><th>向量语义检索</th></tr>
+  <tr><td>原理</td><td>匹配相同的词项</td><td>匹配相近的语义坐标</td></tr>
+  <tr><td>擅长</td><td>精确术语、错误码、配置项名</td><td>同义表达、口语化提问</td></tr>
+  <tr><td>不擅长</td><td>换个说法就搜不到</td><td>精确字面匹配（如 <code>ERR_CONNECTION_RESET</code>）</td></tr>
+</table>
+</div>
+
+<p>两者天生互补，所以成熟系统往往做<strong>混合检索</strong>（挑战 1）。</p>
+
+<h3>2.4 向量数据库与切块（Chunking）</h3>
+<p>
+  向量数据库本质上就是一种<strong>按相似度排序的索引</strong>（数据量大时用 HNSW 等近似最近邻索引加速）。本项目用 <strong>Chroma</strong>——像 SQLite 一样嵌入式运行，<code>uv add chromadb</code> 直接开用；数据量大了以后可平滑迁移到 Qdrant、Milvus 或 PostgreSQL 的 <code>pgvector</code>。
+</p>
+<p>
+  为什么不能把整篇文档做成一个向量？因为太长的文本语义会被“平均稀释”，而且塞进 Prompt 太贵。<strong>切块是 RAG 中最影响效果、也最值得做实验的环节</strong>：
+</p>
+<ul>
+  <li><strong>块太大</strong>：检索不精准、无关噪音多、浪费 token。</li>
+  <li><strong>块太小</strong>：把完整上下文拦腰斩断（例如“步骤 3”被切到另一块）。</li>
+  <li><strong>经验起点</strong>：每块 300～800 字、相邻重叠 50～100 字；对 Markdown 文档优先按标题结构切分。</li>
+</ul>
+
+<h2 id="requirements">3. 需求说明</h2>
+
+<h3><span class="req-tier must">必做</span> 核心功能与评测</h3>
+<ol>
+  <li><strong>语料准备</strong>：至少 50 篇（或总量 20 万字以上）技术文档，推荐你熟悉的领域（见 M0）。</li>
+  <li><strong>索引构建</strong>：<code>uv run index.py &lt;文档目录&gt;</code>，完成加载 → 清洗 → 切块 → 向量化 → 写入 Chroma；每块保存元数据：来源文件、标题路径、块序号。</li>
+  <li><strong>两种切块策略</strong>：固定长度 + 重叠；按 Markdown 标题切分（单节超长再按长度二次切分），支持参数切换。</li>
+  <li><strong>问答与引用</strong>：<code>uv run ask.py "问题"</code>，检索 Top-K（默认 5），组装 Prompt 生成带 <code>[1]</code> <code>[2]</code> 标注的回答并在文末列出来源；<strong>检索不相关时明确回答“文档中没有找到相关信息”</strong>。</li>
+  <li><strong>调试模式</strong>：<code>--debug</code> 打印召回的每个片段原文与相似度分数，方便定位问题。</li>
+  <li>
+    <strong>量化评测（必做！）</strong>：
+    <ul>
+      <li>手工编写至少 20 个问答对（含问题、标准答案要点、来源文件）。</li>
+      <li>计算检索指标：<strong>Hit@K</strong>（正确文件是否出现在前 K 条）和 <strong>MRR</strong>。</li>
+      <li>计算回答指标：用 <strong>LLM-as-judge</strong> 评估回答是否正确且有据可依。</li>
+      <li>用同一份评测集对比两种切块策略的分数。</li>
+    </ul>
+  </li>
+</ol>
+
+<h3><span class="req-tier opt">选做</span> 体验升级</h3>
+<ol>
+  <li><strong>多轮交互追问</strong>：注意追问（如“那怎么配置超时？”）直接拿原句检索效果会很差，需先结合历史改写问题。</li>
+  <li><strong>增量索引</strong>：按文件哈希识别新增、修改或删除，仅重新处理变化文件。</li>
+  <li><strong>元数据过滤</strong>：如 <code>--source nginx</code>，限定只在指定文档子集中检索。</li>
+  <li><strong>对比 Embedding 模型</strong>：对比本地 <code>bge-small-zh-v1.5</code> 与通义 <code>text-embedding-v3</code> 的评测分数。</li>
+</ol>
+
+<h3><span class="req-tier chal">挑战</span> 高阶检索优化</h3>
+<ol>
+  <li><strong>混合检索</strong>：BM25 + 向量检索各召回 Top-K，使用 <strong>RRF</strong> 融合排序。</li>
+  <li><strong>重排序（Rerank）</strong>：粗召回 Top-20，再用 Reranker（如 <code>BAAI/bge-reranker-base</code>）精排出 Top-5。</li>
+  <li><strong>查询改写</strong>：让大模型先将口语问题改写成更适合检索的查询，或拆成多个子问题。</li>
+  <li>每加一项优化，<strong>必须跑一次评测集</strong>验证到底有没有真提升。</li>
+</ol>
+
+<h2 id="architecture">4. 架构设计</h2>
+
+<h3>4.1 模块划分</h3>
+
+<figure>
+<svg class="dgm" viewBox="0 0 760 250" role="img" aria-label="P04 文档问答 RAG 的模块结构图">
+  <!-- 左侧入口 -->
+  <rect class="bx-b" x="20" y="24" width="128" height="48" rx="8"/>
+  <text class="ttl on-b" x="84" y="45" text-anchor="middle">index.py</text>
+  <text class="sm" x="84" y="61" text-anchor="middle">离线建索引入口</text>
+
+  <rect class="bx-a" x="20" y="122" width="128" height="48" rx="8"/>
+  <text class="ttl on-a" x="84" y="143" text-anchor="middle">ask.py</text>
+  <text class="sm" x="84" y="159" text-anchor="middle">在线问答入口</text>
+
+  <rect class="bx-d" x="20" y="192" width="128" height="44" rx="8"/>
+  <text class="lbl" x="84" y="218" text-anchor="middle">eval/ 评测脚本</text>
+
+  <!-- 中间层 -->
+  <rect class="bx" x="206" y="16" width="144" height="36" rx="7"/>
+  <text class="mono" x="278" y="38" text-anchor="middle">loader.py</text>
+
+  <rect class="bx" x="206" y="62" width="144" height="36" rx="7"/>
+  <text class="mono" x="278" y="84" text-anchor="middle">chunker.py</text>
+
+  <rect class="bx-g" x="206" y="122" width="144" height="48" rx="7"/>
+  <text class="mono on-g" x="278" y="143" text-anchor="middle">retriever.py</text>
+  <text class="sm" x="278" y="160" text-anchor="middle">检索 · 融合 · 过滤</text>
+
+  <rect class="bx-a" x="206" y="186" width="144" height="48" rx="7"/>
+  <text class="mono on-a" x="278" y="207" text-anchor="middle">generator.py</text>
+  <text class="sm" x="278" y="224" text-anchor="middle">Prompt · 生成 · 引用</text>
+
+  <!-- 右侧底层共享 -->
+  <rect class="bx-p" x="430" y="26" width="150" height="54" rx="8"/>
+  <text class="mono on-p" x="505" y="50" text-anchor="middle">embedder.py</text>
+  <text class="sm" x="505" y="68" text-anchor="middle">bge / 云端向量化</text>
+
+  <rect class="bx-g" x="430" y="102" width="150" height="54" rx="8"/>
+  <text class="mono on-g" x="505" y="126" text-anchor="middle">store.py</text>
+  <text class="sm" x="505" y="144" text-anchor="middle">Chroma 读写封装</text>
+
+  <rect class="bx" x="430" y="182" width="150" height="52" rx="8"/>
+  <text class="mono" x="505" y="204" text-anchor="middle">llm_client.py</text>
+  <text class="sm" x="505" y="221" text-anchor="middle">复用 P01 客户端</text>
+
+  <!-- 存储图标 -->
+  <rect class="bx-d" x="624" y="102" width="116" height="54" rx="14"/>
+  <text class="lbl" x="682" y="126" text-anchor="middle">data/chroma</text>
+  <text class="sm" x="682" y="143" text-anchor="middle">本地持久化目录</text>
+
+  <!-- 连线 -->
+  <path class="ln" d="M150 40 L202 34" marker-end="url(#ar)"/>
+  <path class="ln" d="M150 56 L202 78" marker-end="url(#ar)"/>
+  <path class="ln" d="M150 146 H202" marker-end="url(#ar)"/>
+  <path class="ln" d="M150 160 L202 204" marker-end="url(#ar)"/>
+  <path class="ln-d" d="M150 208 L202 158" marker-end="url(#ar)"/>
+  <path class="ln-d" d="M150 218 L202 214" marker-end="url(#ar)"/>
+
+  <path class="ln-p" d="M352 74 L426 56" marker-end="url(#ar-p)"/>
+  <path class="ln-p" d="M352 136 L426 68" marker-end="url(#ar-p)"/>
+  <path class="ln-g" d="M352 146 L426 130" marker-end="url(#ar-g)"/>
+  <path class="ln-g" d="M582 129 H620" marker-end="url(#ar-g)"/>
+  <path class="ln-a" d="M352 210 H426" marker-end="url(#ar-a)"/>
+</svg>
+<figcaption>图 4-2　P04 模块结构：离线与在线共享 embedder 与 store，评测直接复用 retriever 与 generator</figcaption>
+</figure>
+
+<h3>4.2 建议的目录结构</h3>
+
+<div class="code" data-lang="text" data-file="目录结构">
+<pre>
+code/p04_doc_rag/
+├── index.py
+├── ask.py
+├── loader.py
+├── chunker.py
+├── embedder.py
+├── store.py
+├── retriever.py
+├── generator.py
+├── data/
+│   ├── docs/          # 原始 Markdown 文档
+│   └── chroma/        # Chroma 向量库（加入 .gitignore）
+└── eval/
+    ├── qa.jsonl       # 评测问答对
+    ├── eval_retrieval.py
+    └── eval_answer.py
+</pre>
+</div>
+
+<h3>4.3 关键接口骨架</h3>
+
+<div class="code" data-lang="python" data-file="chunker.py &amp; embedder.py &amp; retriever.py">
+<pre>
+@dataclass
+class Chunk:
+    id: str           # 建议用 "文件路径#序号"，方便增量更新
+    text: str
+    source: str       # 来源文件
+    heading: str      # 所在标题路径，如 "upstream 模块 &gt; server 指令"
+    index: int
+
+def chunk_fixed(text: str, source: str, size: int = 500, overlap: int = 80) -> list[Chunk]: ...
+def chunk_markdown(text: str, source: str, max_size: int = 800) -> list[Chunk]: ...
+
+class Embedder(Protocol):
+    def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
+    def embed_query(self, text: str) -> list[float]: ...
+
+@dataclass
+class Hit:
+    chunk: Chunk
+    score: float      # 相似度，越大越相似
+
+def retrieve(query: str, k: int = 5, source: str | None = None) -> list[Hit]: ...
+def answer(query: str, hits: list[Hit]) -> tuple[str, list[Hit]]: ...
+</pre>
+</div>
+
+<div class="box note">
+  <div class="t">&#129300; 动手前先想一想</div>
+  <p>为什么要把 <code>embed_documents</code> 和 <code>embed_query</code> 拆成两个方法？（提示：查一下 bge 模型卡关于“查询指令前缀”的说明）</p>
+</div>
+
+<h2 id="steps">5. 实现步骤（里程碑）</h2>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M0</span> 准备语料</span><span class="m-time">约 2 小时</span></div>
+  <p>推荐选用开源技术文档（如 Docker / Kubernetes / nginx 中文 Markdown 文档，仅用于学习）、个人笔记或脱敏后的运维 runbook，最好包含多个主题以检验检索区分度。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong><code>data/docs/</code> 下有至少 50 篇你比较熟悉的文档，方便后面出评测题。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M1</span> Embedding 初体验</span><span class="m-time">约 1 小时</span></div>
+  <p>先不碰文档。写个小脚本用 bge 模型把 10 句话转成向量，两两算余弦相似度并打印矩阵。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>意思相近的句子相似度明显更高；顺便确认一下向量的维度是多少。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M2</span> 最小可用的 RAG</span><span class="m-time">约 3 小时</span></div>
+  <p>固定长度切块 → 向量化 → 存入 Chroma → 检索 → 生成，先不管效果打通全链路。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>问一个文档里明确有答案的问题，能答对并给出来源文件。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M3</span> 引用溯源与“不知道”</span><span class="m-time">约 2 小时</span></div>
+  <p>打磨生成 Prompt，加入引用编号与低相关性拒答逻辑。</p>
+  <div class="checkpoint">
+    <strong>✅ 检查点：</strong>问“今天北京天气怎么样”能老实回答没找到；正常回答里的 <code>[1]</code> <code>[2]</code> 编号和文末来源一一对应。
+  </div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M4</span> 建立评测体系（最关键！）</span><span class="m-time">约 4 小时</span></div>
+  <p>编写至少 20 条评测问答对，实现检索评测脚本与 LLM-as-judge 回答评测脚本。</p>
+  <div class="checkpoint">
+    <strong>✅ 检查点：</strong>跑出类似下面的量化对比表：
+    <div class="code" data-lang="text">
+<pre>
+策略              Hit@1   Hit@5   MRR    回答正确率
+fixed-500-80      0.55    0.80    0.64   0.75
+markdown-800      0.65    0.90    0.74   0.85
+</pre>
+    </div>
+  </div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M5</span> 切块对比与错题归因</span><span class="m-time">约 3 小时</span></div>
+  <p>对比两种切块策略和不同 Top-K；挑出答错的题用 <code>--debug</code> 逐条分析错在“没搜到”还是“搜到了但没答好”。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>能用数据说明哪种切块策略更适合你的语料，以及 Top-K 的合适取值。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M6</span> 选做与挑战</span><span class="m-time">剩余时间</span></div>
+  <p>推荐顺序：混合检索（BM25 + RRF）→ Rerank → 查询改写，每改一步都跑一次评测。</p>
+</div>
+
+<h2 id="hints">6. 提示（卡住 15～30 分钟再展开）</h2>
+
+<details class="hint">
+  <summary>提示 1：本地 Embedding 模型怎么跑？</summary>
+  <div class="hint-body">
+    <div class="code" data-lang="python">
+<pre>
+from sentence_transformers import SentenceTransformer
+
+model = SentenceTransformer("BAAI/bge-small-zh-v1.5")
+vecs = model.encode(["句子一", "句子二"], normalize_embeddings=True)
+</pre>
+    </div>
+    <p><code>normalize_embeddings=True</code> 把向量归一化到单位长度，此时点积直接等于余弦相似度。下载慢时可配置 <code>HF_ENDPOINT</code> 镜像或从 ModelScope 拉取。</p>
+    <p>关于查询指令：bge 模型卡建议在“短问题检索长段落”时可给查询加前缀 <code>为这个句子生成表示以用于检索相关文章：</code>（文档不加）。v1.5 不加也能用，正好拿评测集对比看看差异。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 2：Chroma 基本用法与距离换算</summary>
+  <div class="hint-body">
+    <div class="code" data-lang="python">
+<pre>
+import chromadb
+
+client = chromadb.PersistentClient(path="data/chroma")
+col = client.get_or_create_collection("docs", metadata={"hnsw:space": "cosine"})
+col.upsert(ids=[...], embeddings=[...], documents=[...], metadatas=[...])
+res = col.query(query_embeddings=[qvec], n_results=5, where={"source": "nginx"})
+</pre>
+    </div>
+    <ul>
+      <li>Chroma 返回的是<strong>距离（distance）</strong>而不是相似度；使用余弦距离时，相似度 ≈ <code>1 - distance</code>。</li>
+      <li>自己算好 <code>embeddings</code> 传进去，避免触发 Chroma 内置的默认英文模型下载。</li>
+    </ul>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 3：RAG 的 Prompt 怎么写才不容易胡编？</summary>
+  <div class="hint-body">
+    <ul>
+      <li>把检索到的片段按 <code>[1]</code> <code>[2]</code> 编号并标明来源，用分隔符包起来防注入。</li>
+      <li>明确约束：<strong>只根据提供的资料回答</strong>；引用必须标号；资料里没有就直接说没有。</li>
+      <li>可加一道相似度阈值短路：如果 Top-1 相似度都低于阈值，直接返回“未找到”，既省 API 费用又杜绝胡编。阈值用评测集来定。</li>
+    </ul>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 4：按 Markdown 标题切分的细节</summary>
+  <div class="hint-body">
+    <p>逐行扫描，遇到 <code>#</code> 开头即切分新节，并维护一个“标题栈”记录层级路径（如 <code>upstream 模块 &gt; server 指令</code>）。</p>
+    <p><strong>防误判：</strong>遇到 <code>```</code> 围栏时切换“在代码块内”状态，避免把 shell 注释里的 <code>#</code> 当成标题。把标题路径拼在块文本开头再向量化，检索命中率通常会明显提高。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 5：Hit@K、MRR 与 LLM-as-judge 怎么算？</summary>
+  <div class="hint-body">
+    <ul>
+      <li><strong>Hit@K</strong>：前 K 个召回里是否包含正确来源文件（有记 1，无记 0，取均值）。</li>
+      <li><strong>MRR</strong>：正确答案排第 r 位记 <code>1/r</code>，没命中记 0，取均值——它更看重正确答案是不是排在最前面。</li>
+      <li><strong>LLM-as-judge</strong>：复用 P02 的结构化输出，把问题、标准要点、系统回答交给模型输出 <code>{"correct": bool, "grounded": bool, "reason": str}</code>。记得人工抽查裁判打分是否靠谱。</li>
+    </ul>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 6：多轮追问时怎么检索？</summary>
+  <div class="hint-body">
+    <p>“那怎么配置超时？”缺少主语，直接拿去向量检索必然失准。标准做法是先让大模型结合历史对话，把它改写成独立完整的问题（“nginx upstream 怎么配置超时？”），再拿改写后的问题去检索。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 7：BM25 与 RRF 融合</summary>
+  <div class="hint-body">
+    <p>BM25 可用 <code>rank_bm25</code> 库，中文先用 <code>jieba</code> 分词。RRF 融合公式为 <code>score = Σ 1 / (60 + rank)</code>，只看名次不看原始分值，天然解决两路打分量纲不统一的问题。</p>
+  </div>
+</details>
+
+<h2 id="pitfalls">7. 常见坑</h2>
+
+<div class="tw">
+<table>
+  <tr><th>现象</th><th>原因与排查</th></tr>
+  <tr><td>检索结果完全不相关</td><td>建索引和查询用了不同的 Embedding 模型，或换模型后没重建索引</td></tr>
+  <tr><td>相似度分数“越小越相关”</td><td>把 Chroma 返回的余弦距离直接当相似度用了</td></tr>
+  <tr><td>答对了但引用编号对不上</td><td>Prompt 编号和展示来源列表时的索引顺序不一致</td></tr>
+  <tr><td>文档里明明有，却说没找到</td><td>切块把关键句截断了，或 Top-K 太小——用 <code>--debug</code> 检查召回片段</td></tr>
+  <tr><td>模型用自己背的知识作答</td><td>Prompt 约束不够强，或者召回无关内容逼得模型“自由发挥”</td></tr>
+  <tr><td>建索引慢得像蜗牛</td><td>在循环里一条一条调 <code>encode</code>，必须<strong>批量</strong>向量化</td></tr>
+  <tr><td>重复建索引后数据翻倍</td><td>用了 <code>add</code> 而非 <code>upsert</code>，或 chunk ID 不稳定</td></tr>
+</table>
+</div>
+
+<h2 id="acceptance">8. 验收标准</h2>
+
+<div class="goals">
+  <h4>完工自查清单 <span class="progress-pill" id="p04-acc-prog"></span></h4>
+  <ul class="checklist" data-progress="p04-acc-prog">
+    <li>所有“必做”需求全部完成</li>
+    <li>拥有至少 20 条评测问答对，以及两种切块策略的对比表格</li>
+    <li>对错题做过归因分析，能区分“没检索到”和“检索到了但没答好”</li>
+    <li>文档中不存在的问题，系统能准确回答“未找到”</li>
+    <li>能用自己的话解释 Embedding 是什么，以及向量检索和关键词检索的区别</li>
+    <li>能用自己的话解释：<strong>RAG 和微调分别适合什么场景</strong></li>
+    <li>在 <code>LEARNING_LOG.md</code> 写了复盘并附上评测数据</li>
+  </ul>
+</div>
+
+<h2 id="thinking">9. 扩展思考</h2>
+
+<div class="exercise">
+  <h3>没有标准答案的深度思考</h3>
+  <ol>
+    <li>如果文档库扩大到 100 万篇，哪个环节会先成为瓶颈？向量库怎么选？索引怎么增量更新？</li>
+    <li>企业文档往往有权限隔离（如某些 runbook 仅 DBA 可见）。RAG 应该在检索前过滤权限，还是检索后再过滤？各有什么隐患？</li>
+    <li>Markdown 里的表格、图片、大段代码块用普通切块会遇到什么问题？</li>
+    <li>如今不少模型支持几十万字超长上下文。既然可以把全部文档直接塞进去，还有必要做 RAG 吗？从成本、延迟、注意力准确度三个维度分析。</li>
+    <li>20 题评测集的统计置信度够吗？怎样设计评测集才能真正反映线上真实用户的提问分布？</li>
+  </ol>
+</div>
+
+<h2 id="refs">10. 参考资料</h2>
+
+<ul>
+  <li><a href="https://docs.trychroma.com/" target="_blank" rel="noopener">Chroma 官方文档</a></li>
+  <li><a href="https://www.sbert.net/" target="_blank" rel="noopener">sentence-transformers 文档</a></li>
+  <li><a href="https://huggingface.co/BAAI/bge-small-zh-v1.5" target="_blank" rel="noopener">BAAI/bge-small-zh-v1.5 模型卡</a>（重点看查询指令说明）</li>
+  <li><a href="https://github.com/FlagOpen/FlagEmbedding" target="_blank" rel="noopener">FlagEmbedding</a>（含 Reranker 用法）</li>
+  <li><strong>《图解大模型》第 2 章（嵌入部分）&amp; 第 8 章（语义搜索与 RAG）</strong>：本项目主参考，重点读稠密检索、重排序与 RAG 评估。</li>
+</ul>
+
+<div id="pager"></div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

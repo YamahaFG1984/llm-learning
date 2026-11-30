@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P06 · 本地模型部署与压测 — 后端工程师的大模型实战路线</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-project="6">
+<div id="app">
+<aside id="sidebar"></aside>
+<main>
+
+<span class="chapter-eyebrow">阶段三 · 工程与基础设施 · P06</span>
+<h1>本地模型部署与压测</h1>
+<div class="meta-row">
+  <span class="pill accent">难度 ⭐⭐⭐</span>
+  <span class="pill">建议用时：1 周</span>
+  <span class="pill green">纯 CPU 即可完成必做</span>
+  <span class="pill blue">老本行：Linux / Docker / 性能调优</span>
+</div>
+<p class="lede">
+  把开源大模型真正部署到自己的机器上，像运维一个普通线上服务那样监控它、压测它，最后用真实数据回答业务最常问的问题：
+  <strong>什么任务适合跑本地模型，什么任务必须交给云端 API？</strong>
+</p>
+
+<div class="goals">
+  <h4>你将学到 <span class="progress-pill" id="p06-learn-prog"></span></h4>
+  <ul class="checklist" data-progress="p06-learn-prog">
+    <li>用 Ollama 部署开源小模型，并通过 OpenAI 兼容端点无缝接入已有项目</li>
+    <li>参数量、量化精度（FP16 / Q8 / Q4）与内存/显存估算直觉</li>
+    <li>推理的两大阶段：Prefill（预填充）与 Decode（逐词解码）</li>
+    <li>推理服务四大指标：TTFT、单请求输出速度、总吞吐、并发拐点</li>
+    <li>编写异步压测脚本，产出可靠的性能数据表与 CSV</li>
+    <li>复用 P02 评测集对比本地小模型与云端大模型的质量与性价比</li>
+    <li>（选做/挑战）vLLM、Continuous Batching 与 GPU 监控</li>
+  </ul>
+</div>
+
+<div id="chapter-toc"></div>
+
+<h2 id="goal">1. 项目目标</h2>
+
+<div class="code" data-lang="text" data-file="压测脚本输出示例">
+<pre>
+$ uv run bench.py --endpoint http://localhost:11434/v1 --model qwen2.5:1.5b --concurrency 1,2,4,8
+
+并发   请求数   TTFT P50   TTFT P95   输出速度(每请求)   总吞吐       错误
+1      20       0.21s      0.35s      38.2 tok/s         38 tok/s     0
+2      20       0.30s      0.62s      27.5 tok/s         55 tok/s     0
+4      20       0.85s      1.90s      16.1 tok/s         64 tok/s     0
+8      20       2.40s      5.10s       8.3 tok/s         66 tok/s     0
+</pre>
+</div>
+
+<h2 id="background">2. 背景知识</h2>
+
+<h3>2.1 为什么要本地部署开源模型？</h3>
+<div class="cards">
+  <div class="card"><span class="ic">&#128274;</span><h4>数据不出内网</h4><p>日志、代码、客户隐私不能发给第三方，这是很多企业的硬性合规红线。</p></div>
+  <div class="card"><span class="ic">&#128176;</span><h4>固定成本可控</h4><p>海量简单的分类、抽取任务跑本地小模型，不用按 token 持续烧钱。</p></div>
+  <div class="card"><span class="ic">&#9889;</span><h4>离线与低延迟</h4><p>不依赖外网，内网直连无跨网往返抖动。</p></div>
+  <div class="card"><span class="ic">&#128295;</span><h4>可控可定制</h4><p>版本完全锁死，不会被厂商暗改，还可针对业务微调。</p></div>
+</div>
+
+<h3>2.2 参数量、量化与内存估算</h3>
+<p>
+  “1.5B”代表模型有 15 亿个参数。<strong>量化（Quantization）</strong>就是用更少的比特存储每个参数——好比把无损音乐压成 MP3，体积大幅缩小而质量只有轻微下降。Ollama 默认拉取的大多是 4-bit GGUF 量化版：
+</p>
+
+<div class="tw">
+<table>
+  <tr><th>精度</th><th>每参数约占字节</th><th>1.5B 模型约占</th><th>7B 模型约占</th><th>特点</th></tr>
+  <tr><td><code>FP16 / BF16</code></td><td>2 B</td><td>3 GB</td><td>14 GB</td><td>原始高精度</td></tr>
+  <tr><td><code>INT8 (Q8_0)</code></td><td>≈ 1 B</td><td>1.6 GB</td><td>7.5 GB</td><td>质量几乎无损</td></tr>
+  <tr><td><code>INT4 (Q4_K_M)</code></td><td>≈ 0.5～0.6 B</td><td>1 GB</td><td>4.5 GB</td><td>体积与质量最常用的平衡点</td></tr>
+</table>
+</div>
+
+<div class="box key">
+  <div class="t">&#9733; 运维必备的内存估算直觉</div>
+  <p><code>所需内存 ≈ 模型权重大小 + KV Cache + 运行时开销（约 10%～20%）</code></p>
+  <p>
+    <strong>KV Cache</strong> 是推理时缓存的中间计算结果，避免重复算前文。<strong>上下文越长、并发越高，KV Cache 膨胀得越快。</strong>
+    所以“4.5G 模型放进 8G 内存”不等于能扛高并发，压测时一定要盯紧内存曲线！
+  </p>
+</div>
+
+<h3>2.3 推理的两个阶段：Prefill 与 Decode</h3>
+
+<figure>
+<svg class="dgm" viewBox="0 0 760 175" role="img" aria-label="大模型推理分为 Prefill 并行处理输入阶段和 Decode 逐词串行生成阶段">
+  <rect class="bx" x="14" y="42" width="118" height="62" rx="8"/>
+  <text class="ttl" x="73" y="68" text-anchor="middle">输入 Prompt</text>
+  <text class="sm" x="73" y="88" text-anchor="middle">1000 tokens</text>
+
+  <path class="ln-b" d="M134 73 H168" marker-end="url(#ar-b)"/>
+
+  <rect class="bx-b" x="172" y="34" width="184" height="78" rx="10"/>
+  <text class="ttl on-b" x="264" y="60" text-anchor="middle">阶段 1 · Prefill</text>
+  <text class="sm" x="264" y="80" text-anchor="middle">一次性并行消化全部输入</text>
+  <text class="sm on-b" x="264" y="98" text-anchor="middle">决定首字延迟 TTFT</text>
+
+  <path class="ln-a" d="M358 73 H394" marker-end="url(#ar-a)"/>
+
+  <rect class="bx-a" x="398" y="46" width="90" height="54" rx="8"/>
+  <text class="ttl on-a" x="443" y="70" text-anchor="middle">第 1 个</text>
+  <text class="sm on-a" x="443" y="87" text-anchor="middle">token</text>
+
+  <path class="ln-g" d="M490 73 H524" marker-end="url(#ar-g)"/>
+
+  <rect class="bx-g" x="528" y="34" width="218" height="78" rx="10"/>
+  <text class="ttl on-g" x="637" y="60" text-anchor="middle">阶段 2 · Decode</text>
+  <text class="sm" x="637" y="80" text-anchor="middle">每次只吐 1 个 token，逐个串行循环</text>
+  <text class="sm on-g" x="637" y="98" text-anchor="middle">决定输出速度 (tokens/s)</text>
+
+  <!-- 底部注解 -->
+  <path class="ln-d" d="M73 112 V146 H443 V106"/>
+  <text class="sm on-b" x="258" y="162" text-anchor="middle">TTFT：Prompt 越长，这段等待越久</text>
+  <text class="sm on-g" x="637" y="142" text-anchor="middle">输出越长，循环次数越多</text>
+</svg>
+<figcaption>图 6-1　Prefill 并行算输入，Decode 串行吐输出——所有推理性能现象都源于这两阶段</figcaption>
+</figure>
+
+<h3>2.4 推理服务四大性能指标</h3>
+<div class="tw">
+<table>
+  <tr><th>指标</th><th>含义</th><th>后端运维类比</th></tr>
+  <tr><td><strong>TTFT</strong></td><td>发出请求到收到第一个 token 的耗时</td><td>HTTP 首字节时间（TTFB）</td></tr>
+  <tr><td><strong>单请求输出速度</strong></td><td>单个连接每秒吐出多少 token</td><td>单连接下载带宽</td></tr>
+  <tr><td><strong>总吞吐</strong></td><td>整台机器每秒总共生成多少 token</td><td>服务器网卡总吞吐</td></tr>
+  <tr><td><strong>并发数</strong></td><td>同时在跑的请求数量</td><td>并发连接数</td></tr>
+</table>
+</div>
+<p><strong>核心权衡：</strong>并发升高时，总吞吐先涨后趋平，而单请求速度下降、TTFT 飙升。压测的目的就是找到这个拐点。</p>
+
+<h2 id="requirements">3. 需求说明</h2>
+
+<h3><span class="req-tier must">必做</span> 部署、压测与对比（纯 CPU 可完成）</h3>
+<ol>
+  <li><strong>部署 Ollama</strong>：安装并确认 systemd 服务正常，拉取 2 个不同尺寸的小模型（如 0.5B～1.5B 一个、3B～4B 一个，以 Ollama 模型库最新可用为准）。</li>
+  <li><strong>无缝接入旧项目</strong>：<strong>只改 <code>.env</code> 配置</strong>，让 P01 聊天和 P02 日志分析器跑在本地 Ollama 上。</li>
+  <li><strong>内存观测</strong>：记录加载各模型后的实际内存占用，与按 2.2 节公式估算的数值对比。</li>
+  <li>
+    <strong>压测脚本 <code>bench.py</code></strong>：
+    <ul>
+      <li>支持参数：endpoint、模型名、并发级别列表（如 <code>1,2,4,8</code>）、每级请求数、Prompt 文件。</li>
+      <li>通过流式接口精确测量 TTFT（P50 / P95）、单请求输出速度、总吞吐与错误数。</li>
+      <li>终端输出清晰表格，同时导出 CSV。</li>
+    </ul>
+  </li>
+  <li>
+    <strong>三组对比实验</strong>（每组产出数据和一句话结论）：
+    <ul>
+      <li>小模型 vs 稍大模型：速度差多少？</li>
+      <li>短 Prompt（≈50 token）vs 长 Prompt（≈2000 token）：TTFT 差多少？</li>
+      <li>不同并发级别：总吞吐和单请求延迟如何变化？</li>
+    </ul>
+  </li>
+  <li><strong>质量对比</strong>：用 P02 的评测集对比本地模型与 DeepSeek 的准确率、耗时与成本，在 <code>REPORT.md</code> 写下结论。</li>
+</ol>
+
+<h3><span class="req-tier opt">选做</span> 运维调优</h3>
+<ol>
+  <li><strong>量化对比</strong>：同一模型拉取 Q4 与 Q8（或 FP16）版本，对比体积、速度与 P02 准确率。</li>
+  <li><strong>调优并发参数</strong>：研究 Ollama 的并发环境变量（如 <code>OLLAMA_NUM_PARALLEL</code>，以官方文档为准），调整后重新压测。</li>
+  <li><strong>Docker 部署 Ollama</strong> 并把模型目录挂载出来持久化。</li>
+</ol>
+
+<h3><span class="req-tier chal">挑战</span> GPU 生产推理（需 NVIDIA 显卡，可按小时云租）</h3>
+<ol>
+  <li><strong>部署 vLLM</strong>：用官方 Docker 镜像起一个小模型，用同一套 <code>bench.py</code> 压测并和 Ollama 对比高并发吞吐。</li>
+  <li><strong>理解 Continuous Batching</strong>：结合数据解释为什么 vLLM 高并发吞吐爬升远好于静态批处理。</li>
+  <li><strong>监控大盘</strong>：结合 <code>nvidia-smi</code> 与 vLLM 暴露的 Prometheus 指标接入 Grafana。</li>
+  <li><strong>模型路由</strong>：接入 P05 网关，简单任务路由到本地模型，复杂任务路由到 DeepSeek。</li>
+</ol>
+
+<h2 id="architecture">4. 架构设计</h2>
+
+<figure>
+<svg class="dgm" viewBox="0 0 760 220" role="img" aria-label="P06 压测脚本与评测脚本统一通过 OpenAI 兼容接口对接三个后端">
+  <rect class="bx-b" x="20" y="34" width="160" height="58" rx="8"/>
+  <text class="ttl on-b" x="100" y="58" text-anchor="middle">bench.py</text>
+  <text class="sm" x="100" y="77" text-anchor="middle">异步并发性能压测</text>
+
+  <rect class="bx-p" x="20" y="128" width="160" height="58" rx="8"/>
+  <text class="ttl on-p" x="100" y="152" text-anchor="middle">P02 评测脚本</text>
+  <text class="sm" x="100" y="171" text-anchor="middle">日志分析准确率对比</text>
+
+  <!-- 中间三个兼容端点 -->
+  <rect class="bx-g" x="266" y="16" width="194" height="52" rx="8"/>
+  <text class="ttl on-g" x="363" y="39" text-anchor="middle">Ollama :11434/v1</text>
+  <text class="sm" x="363" y="56" text-anchor="middle">本地 CPU / GPU</text>
+
+  <rect class="bx-d" x="266" y="84" width="194" height="52" rx="8"/>
+  <text class="ttl" x="363" y="107" text-anchor="middle">vLLM :8000/v1（挑战）</text>
+  <text class="sm" x="363" y="124" text-anchor="middle">高并发 GPU 推理</text>
+
+  <rect class="bx-a" x="266" y="152" width="194" height="52" rx="8"/>
+  <text class="ttl on-a" x="363" y="175" text-anchor="middle">DeepSeek 云端 API</text>
+  <text class="sm" x="363" y="192" text-anchor="middle">质量与成本参照基线</text>
+
+  <!-- 右侧输出 -->
+  <rect class="bx" x="546" y="56" width="194" height="106" rx="10"/>
+  <text class="ttl" x="643" y="84" text-anchor="middle">实验产出</text>
+  <text class="mono sm" x="643" y="108" text-anchor="middle">results/*.csv</text>
+  <text class="mono sm on-a" x="643" y="130" text-anchor="middle">REPORT.md</text>
+  <text class="sm" x="643" y="150" text-anchor="middle">环境 · 表格 · 选型结论</text>
+
+  <path class="ln-b" d="M182 54 L262 42" marker-end="url(#ar-b)"/>
+  <path class="ln-b" d="M182 66 L262 106" marker-end="url(#ar-b)"/>
+  <path class="ln-b" d="M182 78 L262 166" marker-end="url(#ar-b)"/>
+  <path class="ln-p" d="M182 146 L262 56" marker-end="url(#ar-p)"/>
+  <path class="ln-p" d="M182 164 L262 180" marker-end="url(#ar-p)"/>
+
+  <path class="ln" d="M462 42 L542 94" marker-end="url(#ar)"/>
+  <path class="ln" d="M462 110 H542" marker-end="url(#ar)"/>
+  <path class="ln" d="M462 178 L542 126" marker-end="url(#ar)"/>
+</svg>
+<figcaption>图 6-2　接口标准化的威力：三者皆兼容 OpenAI 协议，同一套压测和业务代码零修改切换</figcaption>
+</figure>
+
+<h3>4.1 关键接口骨架</h3>
+
+<div class="code" data-lang="python" data-file="bench.py">
+<pre>
+@dataclass
+class RequestResult:
+    ttft: float               # 首 token 耗时（秒）
+    total_time: float         # 总耗时（秒）
+    output_tokens: int
+    error: str | None
+
+async def one_request(client: AsyncOpenAI, model: str, prompt: str, max_tokens: int) -> RequestResult:
+    """发一个流式请求，记录 TTFT、总耗时与输出 token 数"""
+
+async def run_level(client, model, prompt, concurrency: int, total: int) -> list[RequestResult]:
+    """以固定并发数跑完 total 个请求"""
+
+def summarize(results: list[RequestResult], wall_time: float) -> dict:
+    """汇总 P50 / P95 TTFT、单请求输出速度、总吞吐与错误数"""
+</pre>
+</div>
+
+<h2 id="steps">5. 实现步骤（里程碑）</h2>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M1</span> Ollama 跑起来</span><span class="m-time">约 1 小时</span></div>
+  <div class="code" data-lang="bash">
+<pre>
+curl -fsSL https://ollama.com/install.sh | sh
+systemctl status ollama
+ollama pull qwen2.5:1.5b
+ollama run qwen2.5:1.5b
+</pre>
+  </div>
+  <div class="checkpoint">
+    <strong>✅ 检查点：</strong>终端正常对话；<code>curl http://localhost:11434/v1/chat/completions</code> 返回 OpenAI 格式；用 <code>free -h</code> 和 <code>ollama ps</code> 对照内存估算。
+  </div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M2</span> 无缝接入 P01、P02</span><span class="m-time">约 1 小时</span></div>
+  <p>只改 <code>.env</code> 里的 <code>BASE_URL</code> 和模型名运行 P01 与 P02。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>记下小模型和 DeepSeek 的体感差距，以及 P02 的 JSON 结构化输出是否依然稳定。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M3</span> 编写异步压测脚本</span><span class="m-time">约 3 小时</span></div>
+  <p>实现 <code>bench.py</code> 的预热、并发控制、TTFT 采集与汇总输出。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>并发 1 跑一次，人工核对 <code>output_tokens / (total_time - ttft)</code> 是否与 Ollama 日志中的速度接近。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M4</span> 三组性能对比实验</span><span class="m-time">约 3 小时</span></div>
+  <p>依次完成模型尺寸、Prompt 长度、并发梯度三组实验并存盘 CSV。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>三组均有完整数据表与一句话工程结论。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M5</span> 质量对比 + 实验报告</span><span class="m-time">约 2 小时</span></div>
+  <p>在本地模型上重跑 P02 评测集，写出 <code>REPORT.md</code>。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>报告明确写清测试硬件（CPU 型号、内存、模型 tag）、全部数据表与选型建议。</div>
+</div>
+
+<h2 id="hints">6. 提示（卡住 15～30 分钟再展开）</h2>
+
+<details class="hint">
+  <summary>提示 1：OpenAI SDK 怎么连本地 Ollama？</summary>
+  <div class="hint-body">
+    <div class="code" data-lang="python">
+<pre>
+client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")  # key 随便填，但不能为空
+</pre>
+    </div>
+    <p>模型名直接填 <code>ollama list</code> 里显示的名称（如 <code>qwen2.5:1.5b</code>）。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 2：如何精确测 TTFT 和输出 token 数？</summary>
+  <div class="hint-body">
+    <div class="code" data-lang="python">
+<pre>
+start = time.perf_counter()
+ttft = None
+async for chunk in stream:
+    if ttft is None and chunk.choices and chunk.choices[0].delta.content:
+        ttft = time.perf_counter() - start
+</pre>
+    </div>
+    <p>优先通过 <code>stream_options={"include_usage": True}</code> 获取准确 token 数；若服务端不支持，可统计非空内容 chunk 数作近似。对比实验务必固定 <code>max_tokens</code> 且 <code>temperature=0</code>。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 3：异步并发控制与总吞吐口径</summary>
+  <div class="hint-body">
+    <div class="code" data-lang="python">
+<pre>
+sem = asyncio.Semaphore(concurrency)
+async def limited():
+    async with sem:
+        return await one_request(...)
+results = await asyncio.gather(*[limited() for _ in range(total)])
+</pre>
+    </div>
+    <p><strong>注意口径：</strong>总吞吐 = 所有成功请求的输出 token 总和 ÷ 整轮压测的墙钟时间（wall time），千万不要把各请求速度直接相加。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 4：压测数据忽高忽低怎么办？</summary>
+  <div class="hint-body">
+    <ul>
+      <li><strong>冷启动</strong>：Ollama 空闲一段时间会自动卸载模型，正式计时前先发 2～3 个预热请求。</li>
+      <li><strong>资源争抢</strong>：压测时用 <code>htop</code> 确认没有其他高负载进程。</li>
+      <li><strong>样本太少</strong>：每个并发级别至少 20 个请求，并用不易提前结束的 Prompt 固定输出长度。</li>
+    </ul>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 5：GPU 上部署 vLLM 的基本思路</summary>
+  <div class="hint-body">
+    <p>使用官方镜像 <code>vllm/vllm-openai</code> 加 <code>--gpus all</code>，通过 <code>--model</code> 指定 Hugging Face 上的 Instruct 小模型，默认在 8000 端口提供 OpenAI 兼容服务（需提前装好 NVIDIA 驱动和 <code>nvidia-container-toolkit</code>）。</p>
+    <p>vLLM 启动时会预先占满大部分显存留给 KV Cache，这是正常设计，可通过 <code>--gpu-memory-utilization</code> 调整。</p>
+  </div>
+</details>
+
+<h2 id="pitfalls">7. 常见坑</h2>
+
+<div class="tw">
+<table>
+  <tr><th>现象</th><th>原因与排查</th></tr>
+  <tr><td>第一个请求异常慢</td><td>模型冷加载，压测前漏了预热</td></tr>
+  <tr><td>提高并发但总吞吐纹丝不动</td><td>Ollama 默认并发数受限，或内存不足以并行维持多份 KV Cache</td></tr>
+  <tr><td>小模型输出的 JSON 经常非法</td><td>小模型指令遵循能力弱；可简化 Schema、增加示例，或使用 Ollama 结构化输出支持</td></tr>
+  <tr><td>进程突然被杀（Exit 137）</td><td>上下文太长或并发太高撑爆内存被 OOM Killer 干掉，查 <code>dmesg</code></td></tr>
+  <tr><td>vLLM 启动报显存不足</td><td>模型过大或默认 <code>--max-model-len</code> 太长，手动调小上下文长度</td></tr>
+</table>
+</div>
+
+<h2 id="acceptance">8. 验收标准</h2>
+
+<div class="goals">
+  <h4>完工自查清单 <span class="progress-pill" id="p06-acc-prog"></span></h4>
+  <ul class="checklist" data-progress="p06-acc-prog">
+    <li>所有“必做”需求全部完成</li>
+    <li>P01、P02 仅改配置即可在本地 Ollama 和 DeepSeek 之间切换</li>
+    <li><code>REPORT.md</code> 包含硬件环境、3 组以上性能对比、质量对比与选型结论</li>
+    <li>能根据参数量和量化位数，口算估算一个模型大约需要多少内存</li>
+    <li>能用自己的话讲清 <strong>Prefill 和 Decode 的区别</strong>，以及为何长 Prompt 会拉高 TTFT</li>
+    <li>能解释为何并发提高时总吞吐上升而单请求速度下降</li>
+    <li>在 <code>LEARNING_LOG.md</code> 写了复盘</li>
+  </ul>
+</div>
+
+<h2 id="thinking">9. 扩展思考</h2>
+
+<div class="exercise">
+  <h3>没有标准答案的深度思考</h3>
+  <ol>
+    <li>公司规定全部日志分析必须在内网完成。结合你的压测数据，需要什么规格的机器、能同时撑住多少人？</li>
+    <li>对比一台 GPU 服务器的月租和 DeepSeek API 账单，日调用量达到多少时自建才划算？还要算上哪些隐性运维成本？</li>
+    <li>量化降低了模型体积，代价是轻微质量损失。你的评测集能测出 Q4 与 Q8 的差别吗？测不出来意味着无损，还是评测集不够敏感？</li>
+    <li>如果大量请求共用同一段很长的 system prompt，KV Cache 有什么办法复用？（关键词：Prefix Caching）</li>
+    <li>把本地推理当作核心生产服务来运维，你会配置哪些监控指标和告警阈值？</li>
+  </ol>
+</div>
+
+<h2 id="refs">10. 参考资料</h2>
+
+<ul>
+  <li><a href="https://ollama.com/" target="_blank" rel="noopener">Ollama 官网与模型库</a> &amp; <a href="https://github.com/ollama/ollama/blob/main/docs/openai.md" target="_blank" rel="noopener">OpenAI 兼容文档</a></li>
+  <li><a href="https://docs.vllm.ai/" target="_blank" rel="noopener">vLLM 官方文档</a>（Quickstart、Docker 与 Prometheus 监控）</li>
+  <li><strong>《图解大模型》第 3 章（LLM 的内部机制）</strong>：读逐个 token 生成与 KV 缓存段落；其余留到 <a href="p08.html">P08</a>。</li>
+  <li><strong>《图解大模型》第 12 章</strong>：选读介绍量化的段落，微调部分可跳过。</li>
+</ul>
+
+<div id="pager"></div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

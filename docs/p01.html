@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P01 · 命令行聊天机器人 — 后端工程师的大模型实战路线</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-project="1">
+<div id="app">
+<aside id="sidebar"></aside>
+<main>
+
+<span class="chapter-eyebrow">阶段一 · 会用 API · P01</span>
+<h1>命令行聊天机器人</h1>
+<div class="meta-row">
+  <span class="pill accent">难度 ⭐</span>
+  <span class="pill">建议用时：1 周</span>
+  <span class="pill blue">老本行：Python / HTTP</span>
+</div>
+<p class="lede">
+  用 Python 写一个在终端里运行的精简版 ChatGPT。这个项目本身不难，却是后面所有项目的地基——
+  <strong>做完以后你会发现，大模型 API 本质上就是一个普通的无状态 HTTP 接口</strong>，它的神秘感会瞬间消失一大半。
+</p>
+
+<div class="goals">
+  <h4>你将学到 <span class="progress-pill" id="p01-learn-prog"></span></h4>
+  <ul class="checklist" data-progress="p01-learn-prog">
+    <li>大模型 API 的请求和响应结构（<code>messages</code>、<code>role</code>、<code>choices</code>、<code>usage</code>）</li>
+    <li><strong>大模型本身没有记忆</strong>：多轮对话是靠客户端每次把历史消息全部发过去实现的</li>
+    <li><code>system</code> Prompt 的作用</li>
+    <li><code>temperature</code> 等采样参数对输出随机性的影响</li>
+    <li>Token 是什么，为什么 API 按 token 收费，上下文窗口为什么有上限</li>
+    <li>流式输出（Streaming / SSE）的原理与实现</li>
+    <li>工程习惯：用 <code>.env</code> 管理密钥、封装可复用的客户端、处理错误和重试</li>
+  </ul>
+</div>
+
+<div id="chapter-toc"></div>
+
+<h2 id="goal">1. 项目目标</h2>
+
+<p>最终在终端里跑起来的效果像这样：</p>
+
+<div class="code" data-lang="text" data-file="终端效果预览">
+<pre>
+$ uv run chat.py
+🤖 你好！有什么可以帮你？（输入 /help 查看命令）
+你&gt; 用一句话解释什么是 Docker
+🤖 Docker 是一种把应用和它的运行环境一起打包成“集装箱”的技术……
+   [tokens: 输入 32 / 输出 58 · 耗时 1.8s]
+你&gt; 那它和虚拟机有什么区别？
+🤖 ……（能记住上一轮聊的是 Docker）
+</pre>
+</div>
+
+<h2 id="background">2. 背景知识：用后端视角看大模型 API</h2>
+
+<h3>2.1 大模型 API 就是一个无状态的 HTTP 接口</h3>
+
+<p>用后端开发的话来说，调用大模型就是发一个标准的 <code>POST</code> 请求：</p>
+
+<div class="code" data-lang="http" data-file="HTTP 请求示例">
+<pre>
+POST https://api.deepseek.com/chat/completions
+Authorization: Bearer sk-xxxx
+Content-Type: application/json
+
+{
+  "model": "deepseek-chat",
+  "messages": [
+    {"role": "system", "content": "你是一个运维专家"},
+    {"role": "user",   "content": "什么是 Docker？"}
+  ],
+  "temperature": 0.7
+}
+</pre>
+</div>
+
+<p>服务端返回一段 JSON（简化后）：</p>
+
+<div class="code" data-lang="json" data-file="HTTP 响应示例">
+<pre>
+{
+  "choices": [
+    {
+      "message": {"role": "assistant", "content": "Docker 是……"},
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {"prompt_tokens": 20, "completion_tokens": 58, "total_tokens": 78}
+}
+</pre>
+</div>
+
+<p><code>messages</code> 列表里有三种核心角色，用后端概念来对应非常直白：</p>
+
+<div class="tw">
+<table>
+  <tr><th>role</th><th>含义</th><th>后端类比</th></tr>
+  <tr><td><code>system</code></td><td>设定模型的身份、规则、输出风格</td><td>全局配置 / 启动参数</td></tr>
+  <tr><td><code>user</code></td><td>用户这一轮说的话</td><td>本次请求参数</td></tr>
+  <tr><td><code>assistant</code></td><td>模型之前给出的回复</td><td>历史响应记录</td></tr>
+</table>
+</div>
+
+<div class="box key">
+  <div class="t">&#9733; 核心认知：接口是完全无状态的</div>
+  <p>
+    大模型 API 就像一个<strong>不带 Session 的 REST 接口</strong>。服务端不会记住你上一秒问了什么。
+    想要实现多轮对话，你的客户端必须自己把历史存下来，每一轮都把<strong>全部历史</strong>塞进 <code>messages</code> 里重新发过去。
+  </p>
+</div>
+
+<figure>
+<svg class="dgm" viewBox="0 0 760 270" role="img" aria-label="多轮对话时客户端每次都需要把历史消息完整发送给大模型 API">
+  <!-- 参与者 -->
+  <rect class="bx-b" x="80" y="16" width="160" height="40" rx="8"/>
+  <text class="ttl on-b" x="160" y="41" text-anchor="middle">你的程序（客户端）</text>
+  <path class="ln-d" d="M160 56 V254"/>
+
+  <rect class="bx-a" x="520" y="16" width="160" height="40" rx="8"/>
+  <text class="ttl on-a" x="600" y="41" text-anchor="middle">大模型 API（无状态）</text>
+  <path class="ln-d" d="M600 56 V254"/>
+
+  <!-- 第 1 轮 -->
+  <path class="ln-b" d="M164 88 H594" marker-end="url(#ar-b)"/>
+  <text class="mono" x="380" y="80" text-anchor="middle">[system, user1]</text>
+
+  <path class="ln-a" d="M594 118 H166" marker-end="url(#ar-a)"/>
+  <text class="mono on-a" x="380" y="110" text-anchor="middle">assistant1</text>
+
+  <rect class="bx-g" x="30" y="132" width="260" height="28" rx="6"/>
+  <text class="sm on-g" x="160" y="150" text-anchor="middle">客户端自己把 assistant1 追加到历史</text>
+
+  <!-- 第 2 轮 -->
+  <path class="ln-b" d="M164 186 H594" marker-end="url(#ar-b)"/>
+  <text class="mono" x="380" y="178" text-anchor="middle">[system, user1, assistant1, user2]</text>
+
+  <path class="ln-a" d="M594 216 H166" marker-end="url(#ar-a)"/>
+  <text class="mono on-a" x="380" y="208" text-anchor="middle">assistant2</text>
+
+  <rect class="bx-r" x="30" y="230" width="260" height="28" rx="6"/>
+  <text class="sm on-r" x="160" y="248" text-anchor="middle">历史越滚越长 → 每轮 token 越来越多</text>
+</svg>
+<figcaption>图 1-1　多轮对话的真相：客户端自己滚雪球式维护 messages</figcaption>
+</figure>
+
+<p>看懂了这张图，两个常见疑问就迎刃而解了：</p>
+<ul>
+  <li><strong>为什么聊得越久越贵？</strong>因为每一轮都要把之前的历史重新发一遍、重新计费。</li>
+  <li><strong>为什么有上下文窗口上限？</strong>历史长到超过模型能处理的最大 token 数时，就必须截断或做摘要压缩。</li>
+</ul>
+
+<h3>2.2 Token 是什么</h3>
+<p>
+  Token 是模型处理文本的最小单位，可以粗略理解为“词的碎片”。大致换算：
+</p>
+<ul>
+  <li>英文：1 个 token ≈ 0.75 个单词</li>
+  <li>中文：1 个汉字 ≈ 0.6～1 个 token（取决于不同模型的分词器）</li>
+</ul>
+<p>
+  模型不认识“字”，只认识 token 编号。API 返回的 <code>usage</code> 字段会告诉你这次用了多少输入/输出 token，这就是计费依据。
+  现在只需要建立这个概念，token 具体怎么切出来的，留到 <a href="p08.html">P08 原理实验室</a> 里亲手实现。
+</p>
+
+<h3>2.3 Temperature 控制随机性</h3>
+<p>
+  模型生成文字时，每一步都是在“下一个 token 可能是什么”的概率分布里<strong>抽样</strong>。<code>temperature</code> 控制抽样的发散程度：
+</p>
+
+<div class="tw">
+<table>
+  <tr><th>取值范围</th><th>输出效果</th><th>适合场景</th></tr>
+  <tr><td><code>0 ～ 0.3</code></td><td>稳定、收敛，多次提问结果几乎一致</td><td>代码生成、数据提取、日志分类</td></tr>
+  <tr><td><code>0.7 ～ 1.0</code></td><td>有一定变化，表达更自然</td><td>日常对话、问答助手</td></tr>
+  <tr><td><code>1.2 以上</code></td><td>天马行空，但也容易胡言乱语</td><td>头脑风暴、创意写作</td></tr>
+</table>
+</div>
+
+<h3>2.4 流式输出（Streaming）</h3>
+<p>
+  不开流式时，你要干等模型把整段话全部生成完才一次性收到响应，长回答动辄等十几秒。
+  开启 <code>stream=True</code> 后，服务端通过 <strong>SSE（Server-Sent Events）</strong> 一边生成一边推送——一个保持打开的 HTTP 响应，服务端不断写入 <code>data: {...}\n\n</code>。你在 ChatGPT 网页上看到的“打字机效果”正是这个原理。
+</p>
+
+<h2 id="requirements">3. 需求说明</h2>
+
+<h3><span class="req-tier must">必做</span> 核心功能</h3>
+<ol>
+  <li><strong>基础对话</strong>：在终端里输入问题，得到模型的回答。</li>
+  <li><strong>多轮对话</strong>：模型能记住之前聊过的内容。</li>
+  <li><strong>流式输出</strong>：回答逐字显示，而不是等全部生成完才一次性打印。</li>
+  <li><strong>System Prompt</strong>：启动时可通过命令行参数指定，例如 <code>--system "你是一个 Linux 专家"</code>。</li>
+  <li><strong>用量统计</strong>：每轮回答结束后显示本轮的输入 / 输出 token 数和耗时。</li>
+  <li><strong>内置命令</strong>：<code>/help</code> 显示帮助、<code>/clear</code> 清空对话历史、<code>/exit</code> 退出。</li>
+  <li><strong>配置与密钥管理</strong>：API Key、Base URL、模型名从 <code>.env</code> 文件读取，绝不写死在代码里。</li>
+  <li><strong>错误处理</strong>：网络断开、Key 错误、触发限流（HTTP 429）时给出友好提示，程序不崩溃。</li>
+</ol>
+
+<h3><span class="req-tier opt">选做</span> 体验升级</h3>
+<ol>
+  <li><code>/save &lt;文件名&gt;</code> 和 <code>/load &lt;文件名&gt;</code>：把对话历史保存为 JSON 文件，或从文件恢复。</li>
+  <li><code>/temp &lt;数值&gt;</code>：在对话过程中动态修改 temperature。</li>
+  <li><code>/model &lt;模型名&gt;</code>：切换模型（例如在 <code>deepseek-chat</code> 和 <code>deepseek-reasoner</code> 之间切换）。</li>
+  <li><strong>累计费用估算</strong>：根据厂商价格表估算本次会话总花费。</li>
+  <li><strong>自动重试</strong>：遇到 429 或 5xx 错误时，用指数退避（exponential backoff）自动重试。</li>
+  <li>用 <a href="https://github.com/Textualize/rich" target="_blank" rel="noopener">rich</a> 库渲染 Markdown，让代码块高亮显示。</li>
+</ol>
+
+<h3><span class="req-tier chal">挑战</span> 工程进阶</h3>
+<ol>
+  <li>
+    <strong>上下文管理</strong>：历史消息 token 总数超过阈值（如 8000）时自动处理，尝试两种策略：
+    <ul>
+      <li>滑动窗口：丢掉最早的几轮对话（保留 system prompt）。</li>
+      <li>摘要压缩：调用模型把早期对话总结成一段要点，替换原来的多轮历史。</li>
+    </ul>
+  </li>
+  <li><strong>多厂商切换</strong>：同一套代码，只改 <code>.env</code> 就能在 DeepSeek、通义千问、智谱之间无缝切换。</li>
+  <li><strong>不用 SDK</strong>：用 <code>httpx</code> 直接发 HTTP 请求并自己解析 SSE 流，彻底吃透流式协议。</li>
+</ol>
+
+<h2 id="architecture">4. 架构设计</h2>
+
+<h3>4.1 模块划分</h3>
+
+<figure>
+<svg class="dgm" viewBox="0 0 760 220" role="img" aria-label="P01 命令行聊天机器人的模块依赖关系">
+  <rect class="bx-b" x="20" y="80" width="165" height="62" rx="8"/>
+  <text class="ttl on-b" x="102" y="105" text-anchor="middle">chat.py</text>
+  <text class="sm" x="102" y="125" text-anchor="middle">命令行交互 · 命令解析</text>
+
+  <path class="ln" d="M187 111 H225" marker-end="url(#ar)"/>
+
+  <rect class="bx-g" x="229" y="80" width="175" height="62" rx="8"/>
+  <text class="ttl on-g" x="316" y="105" text-anchor="middle">ChatSession</text>
+  <text class="sm" x="316" y="125" text-anchor="middle">维护历史 · 统计用量</text>
+
+  <path class="ln" d="M406 111 H444" marker-end="url(#ar)"/>
+
+  <rect class="bx-a" x="448" y="80" width="165" height="62" rx="8"/>
+  <text class="ttl on-a" x="530" y="105" text-anchor="middle">LLMClient</text>
+  <text class="sm" x="530" y="125" text-anchor="middle">API 调用 · 流式 · 重试</text>
+
+  <path class="ln-a" d="M615 111 H652" marker-end="url(#ar-a)"/>
+
+  <rect class="bx" x="656" y="84" width="88" height="54" rx="24"/>
+  <text class="lbl" x="700" y="115" text-anchor="middle">大模型 API</text>
+
+  <rect class="bx-d" x="448" y="14" width="165" height="42" rx="8"/>
+  <text class="mono sm" x="530" y="32" text-anchor="middle">.env / config.py</text>
+  <text class="sm" x="530" y="48" text-anchor="middle">读取密钥与配置</text>
+  <path class="ln-d" d="M530 58 V76" marker-end="url(#ar)"/>
+
+  <text class="sm on-a" x="530" y="168" text-anchor="middle">放在 code/common/ 下</text>
+  <text class="sm" x="530" y="184" text-anchor="middle">后续项目 P02～P09 持续复用</text>
+</svg>
+<figcaption>图 1-2　职责分层：把通用客户端与聊天业务逻辑解耦</figcaption>
+</figure>
+
+<ul>
+  <li><code>LLMClient</code>：只负责“发请求、收响应”，完全不知道什么是多轮对话。放在 <code>code/common/</code> 下供后续项目复用。</li>
+  <li><code>ChatSession</code>：负责维护 <code>messages</code> 列表、追加消息、清空、保存/加载以及统计 token。</li>
+  <li><code>chat.py</code>：负责和用户交互，解析 <code>/</code> 开头的命令。</li>
+</ul>
+
+<h3>4.2 建议的目录结构</h3>
+
+<div class="code" data-lang="text" data-file="目录结构">
+<pre>
+code/
+├── pyproject.toml
+├── .env                  # 不要提交到 git！
+├── .env.example          # 提交一份示例，写明需要哪些变量
+├── .gitignore
+├── common/
+│   ├── __init__.py
+│   ├── config.py         # 读取 .env
+│   └── llm_client.py     # LLMClient（跨项目复用）
+└── p01_cli_chat/
+    ├── session.py        # ChatSession
+    └── chat.py           # 命令行入口
+</pre>
+</div>
+
+<h3>4.3 关键接口骨架（供参考）</h3>
+
+<div class="code" data-lang="python" data-file="common/llm_client.py">
+<pre>
+from dataclasses import dataclass
+from typing import Iterator
+
+@dataclass
+class Usage:
+    prompt_tokens: int
+    completion_tokens: int
+
+class LLMClient:
+    def __init__(self, api_key: str, base_url: str, model: str): ...
+
+    def chat(self, messages: list[dict], temperature: float = 0.7) -> tuple[str, Usage]:
+        """非流式：返回完整回复和用量"""
+
+    def chat_stream(self, messages: list[dict], temperature: float = 0.7) -> Iterator[str]:
+        """流式：逐段 yield 文本。思考一下：流式模式下，用量信息怎么拿到？"""
+</pre>
+</div>
+
+<div class="code" data-lang="python" data-file="p01_cli_chat/session.py">
+<pre>
+class ChatSession:
+    def __init__(self, client: LLMClient, system_prompt: str | None = None): ...
+    def ask(self, user_input: str) -> Iterator[str]:
+        """发送并流式返回，结束后把完整回复存进历史"""
+    def clear(self) -> None: ...
+    def save(self, path: str) -> None: ...
+    def load(self, path: str) -> None: ...
+</pre>
+</div>
+
+<h2 id="steps">5. 实现步骤（里程碑）</h2>
+
+<div class="milestone">
+  <div class="m-head">
+    <span class="m-title"><span class="m-num">M0</span> 环境准备</span>
+    <span class="m-time">约 1 小时</span>
+  </div>
+  <ol>
+    <li>安装 uv：<code>curl -LsSf https://astral.sh/uv/install.sh | sh</code></li>
+    <li>在 <code>code/</code> 目录初始化：<code>uv init</code>，再添加依赖：<code>uv add openai python-dotenv rich</code></li>
+    <li>到 <a href="https://platform.deepseek.com/" target="_blank" rel="noopener">DeepSeek 开放平台</a> 注册账号、充值少量金额、创建 API Key</li>
+    <li>创建 <code>.env</code>、<code>.env.example</code> 和 <code>.gitignore</code></li>
+  </ol>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>执行 <code>git status</code> 时看不到 <code>.env</code> 文件。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head">
+    <span class="m-title"><span class="m-num">M1</span> Hello LLM</span>
+    <span class="m-time">约 1 小时</span>
+  </div>
+  <p>写一个不超过 15 行的脚本：发一句“你好”，打印模型的回复和 <code>usage</code>。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>能正常打印回复；再用 <code>print(response)</code> 把完整响应对象打出来，逐字段对照第 2.1 节理解含义。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head">
+    <span class="m-title"><span class="m-num">M2</span> 封装 LLMClient + 单轮对话循环</span>
+    <span class="m-time">约 2 小时</span>
+  </div>
+  <p>写一个 <code>while True</code> 循环读取用户输入并调用模型。这一步刻意<strong>不保存历史</strong>。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>先说“我叫小王”，再问“我叫什么？”，模型答不上来。<strong>亲眼验证大模型没有记忆</strong>，这一步非常重要。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head">
+    <span class="m-title"><span class="m-num">M3</span> 多轮对话 + System Prompt</span>
+    <span class="m-time">约 2 小时</span>
+  </div>
+  <p>实现 <code>ChatSession</code>，维护消息历史并支持启动时传入 System Prompt。</p>
+  <div class="checkpoint">
+    <strong>✅ 检查点：</strong>
+    <ul>
+      <li>再做一次“我叫小王”测试，这次模型能记住你的名字。</li>
+      <li>设置 system prompt 为“你是一只猫，每句话都以‘喵’结尾”，观察输出变化。</li>
+    </ul>
+  </div>
+</div>
+
+<div class="milestone">
+  <div class="m-head">
+    <span class="m-title"><span class="m-num">M4</span> 流式输出 + 用量统计</span>
+    <span class="m-time">约 2 小时</span>
+  </div>
+  <p>接入流式模式，并统计每轮输入/输出 token 数与耗时。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>回答逐字出现，每轮结束打印 token 数与耗时。留意观察：<strong>随着轮数增加，输入 token 数是如何增长的？</strong></div>
+</div>
+
+<div class="milestone">
+  <div class="m-head">
+    <span class="m-title"><span class="m-num">M5</span> 内置命令、配置与错误处理</span>
+    <span class="m-time">约 2 小时</span>
+  </div>
+  <p>补全 <code>/help</code>、<code>/clear</code>、<code>/exit</code> 以及异常捕获逻辑。</p>
+  <div class="checkpoint">
+    <strong>✅ 检查点：</strong>
+    <ul>
+      <li>故意把 API Key 改错，程序给出友好提示，不打印大段 Traceback。</li>
+      <li>断网后发送一条消息，程序不崩溃且能继续运行。</li>
+    </ul>
+  </div>
+</div>
+
+<div class="milestone">
+  <div class="m-head">
+    <span class="m-title"><span class="m-num">M6</span> 选做与挑战</span>
+    <span class="m-time">剩余时间</span>
+  </div>
+  <p>挑你感兴趣的完成。<strong>推荐优先做“挑战 1：上下文管理”</strong>，后面做 Web 服务和 Agent 都会用到。</p>
+</div>
+
+<h2 id="hints">6. 提示（卡住 15～30 分钟再展开）</h2>
+
+<details class="hint">
+  <summary>提示 1：DeepSeek 怎么用 openai SDK 调用？</summary>
+  <div class="hint-body">
+    <p>DeepSeek 完全兼容 OpenAI 的接口格式，只需修改 <code>base_url</code>：</p>
+    <div class="code" data-lang="python">
+<pre>
+from openai import OpenAI
+
+client = OpenAI(api_key="sk-...", base_url="https://api.deepseek.com")
+resp = client.chat.completions.create(
+    model="deepseek-chat",
+    messages=[{"role": "user", "content": "你好"}],
+)
+print(resp.choices[0].message.content)
+print(resp.usage)
+</pre>
+    </div>
+    <p>通义千问的 base_url 是 <code>https://dashscope.aliyuncs.com/compatible-mode/v1</code>，智谱的是 <code>https://open.bigmodel.cn/api/paas/v4/</code>，具体以官方文档为准。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 2：流式输出怎么写？</summary>
+  <div class="hint-body">
+    <div class="code" data-lang="python">
+<pre>
+stream = client.chat.completions.create(model=..., messages=..., stream=True)
+for chunk in stream:
+    delta = chunk.choices[0].delta.content
+    if delta:
+        print(delta, end="", flush=True)
+</pre>
+    </div>
+    <p>注意 <code>flush=True</code>，否则终端会缓冲输出看不到逐字效果。同时要把每段 <code>delta</code> 收集起来拼成完整回复，再存进对话历史。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 3：流式模式下怎么拿到 token 用量？</summary>
+  <div class="hint-body">
+    <p>在请求里加上 <code>stream_options={"include_usage": True}</code>。这样流的<strong>最后一个 chunk</strong> 会带上 <code>usage</code> 字段，但注意这个 chunk 的 <code>choices</code> 是空列表，直接访问 <code>chunk.choices[0]</code> 会报 <code>IndexError</code>。</p>
+    <p>如果某个厂商不支持该参数，可以退而求其次用 <code>tiktoken</code> 做近似估算。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 4：生成器里怎么在流结束后执行“存历史”的逻辑？</summary>
+  <div class="hint-body">
+    <div class="code" data-lang="python">
+<pre>
+def ask(self, user_input):
+    self.messages.append({"role": "user", "content": user_input})
+    parts = []
+    for piece in self.client.chat_stream(self.messages):
+        parts.append(piece)
+        yield piece
+    self.messages.append({"role": "assistant", "content": "".join(parts)})
+</pre>
+    </div>
+    <p><strong>进一步思考：</strong>如果流式输出进行到一半网络断了，<code>messages</code> 会处于什么状态？下一轮对话会不会出错？你该怎么处理？</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 5：需要捕获哪些异常？</summary>
+  <div class="hint-body">
+    <p>openai SDK 提供了一组细分异常类：<code>openai.AuthenticationError</code>（401）、<code>openai.RateLimitError</code>（429）、<code>openai.APIConnectionError</code>（网络问题）、<code>openai.APIStatusError</code>（其他 HTTP 错误）。</p>
+    <p>另外 SDK 默认 <code>max_retries=2</code>。如果你要自己实现指数退避重试，记得先把 SDK 的 <code>max_retries</code> 设为 <code>0</code>，避免套娃重试两层。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 6：摘要压缩的思路</summary>
+  <div class="hint-body">
+    <ol>
+      <li>每轮结束后计算当前历史 token 总数（用上一轮返回的 <code>prompt_tokens + completion_tokens</code> 是很好的近似）。</li>
+      <li>超过阈值时，取出最早的 N 轮对话，另发一次请求让模型总结成 200 字以内的要点。</li>
+      <li>把这 N 轮替换成一条消息，例如 <code>{"role": "system", "content": "之前对话的摘要：……"}</code>。</li>
+      <li>思考：摘要过程中哪些信息容易丢失？（比如用户的名字、精确的数字或报错码）</li>
+    </ol>
+  </div>
+</details>
+
+<h2 id="pitfalls">7. 常见坑</h2>
+
+<div class="tw">
+<table>
+  <tr><th>现象</th><th>原因与排查</th></tr>
+  <tr><td>流式输出时终端看不到逐字效果</td><td><code>print</code> 忘了加 <code>flush=True</code></td></tr>
+  <tr><td>模型记不住之前的对话</td><td>忘了把 <code>assistant</code> 的回复追加到 <code>messages</code></td></tr>
+  <tr><td>存进历史的回复是空的</td><td>流式模式下没有把每段 <code>delta</code> 拼接起来</td></tr>
+  <tr><td><code>IndexError: list index out of range</code></td><td>开启 <code>include_usage</code> 后，最后一个 chunk 的 <code>choices</code> 为空</td></tr>
+  <tr><td>API Key 被提交到了 GitHub</td><td><code>.gitignore</code> 没配好。<strong>一旦泄露，请立刻到控制台作废该 Key</strong></td></tr>
+  <tr><td>用 <code>deepseek-reasoner</code> 时报错</td><td>推理模型对参数有限制（如可能不支持 <code>temperature</code>），且思考过程在单独字段里，请查官方文档</td></tr>
+</table>
+</div>
+
+<h2 id="acceptance">8. 验收标准</h2>
+
+<div class="goals">
+  <h4>完工自查清单 <span class="progress-pill" id="p01-acc-prog"></span></h4>
+  <ul class="checklist" data-progress="p01-acc-prog">
+    <li>所有“必做”需求全部完成</li>
+    <li>代码里没有任何硬编码的 API Key，<code>.env</code> 未被 Git 跟踪</li>
+    <li><code>LLMClient</code> 放在 <code>common/</code> 下，与 P01 业务解耦，可被后续项目直接复用</li>
+    <li>能对照真实 API 响应，口头讲清楚 <code>messages</code>、<code>choices</code>、<code>finish_reason</code>、<code>usage</code> 的含义</li>
+    <li>能用自己的话回答：<strong>“大模型是怎么记住上下文的？”</strong></li>
+    <li>做过对比实验：同一个问题分别用 <code>temperature=0</code> 和 <code>1.5</code> 各问 3 次，记录观察到的差异</li>
+    <li>在 <code>LEARNING_LOG.md</code> 中写完复盘</li>
+  </ul>
+</div>
+
+<h2 id="thinking">9. 扩展思考</h2>
+
+<div class="exercise">
+  <h3>没有标准答案的深度思考</h3>
+  <p>想清楚后可以记在学习日志里，这些思考会直接连接到后面的项目。</p>
+  <ol>
+    <li>既然每轮都要把全部历史发过去，ChatGPT 这类产品是怎么支撑超长对话的？你能想到几种工程方案？</li>
+    <li><code>finish_reason</code> 除了 <code>stop</code>，还可能是 <code>length</code>。什么情况下会出现 <code>length</code>？你的程序应该如何应对？</li>
+    <li>把 <code>temperature</code> 设为 <code>0</code>，同样的问题问 5 次，结果是不是<strong>完全</strong>一字不差？如果不是，可能是什么原因？</li>
+    <li>很多厂商提供“上下文缓存”（Context Caching），对重复的输入前缀按更低价格计费。结合 2.1 节想想，为什么它对多轮对话尤其划算？怎样组织 <code>messages</code> 更容易命中缓存？</li>
+    <li>如果要把这个命令行工具改造成一个<strong>多用户的 Web 服务</strong>，对话历史应该存在哪里？要额外考虑哪些问题？（这正是 <a href="p05.html">P05</a> 要解决的）</li>
+  </ol>
+</div>
+
+<h2 id="refs">10. 参考资料</h2>
+
+<ul>
+  <li><a href="https://api-docs.deepseek.com/zh-cn/" target="_blank" rel="noopener">DeepSeek API 文档</a>：重点看“对话补全”“多轮对话”“错误码”。</li>
+  <li><a href="https://github.com/openai/openai-python" target="_blank" rel="noopener">openai-python SDK</a>：README 中有流式、错误处理、重试的官方示例。</li>
+  <li><a href="https://platform.openai.com/tokenizer" target="_blank" rel="noopener">OpenAI Tokenizer 在线工具</a>：输入一段中文，直观感受 token 是怎么切分的。</li>
+  <li><strong>《图解大模型》第 1 章（大语言模型简介）</strong>：这次只读“大模型能做什么”的部分，原理先跳过。</li>
+</ul>
+
+<div id="pager"></div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P08 · 原理实验室 — 后端工程师的大模型实战路线</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-project="8">
+<div id="app">
+<aside id="sidebar"></aside>
+<main>
+
+<span class="chapter-eyebrow">阶段四 · 回头补原理 · P08</span>
+<h1>原理实验室</h1>
+<div class="meta-row">
+  <span class="pill accent">难度 ⭐⭐⭐⭐</span>
+  <span class="pill">建议用时：2 周</span>
+  <span class="pill green">纯 CPU · 0 API 费用</span>
+  <span class="pill blue">Jupyter Notebook + 重读《图解大模型》</span>
+</div>
+<p class="lede">
+  恭喜你走到了这一步！前面 7 个项目里，你已经和 token、temperature、embedding、KV Cache 打过无数交道。
+  现在是时候<strong>打开黑盒</strong>了——不是靠死啃枯燥的公式，而是用你最擅长的方式：<strong>写代码做 5 组小实验</strong>，把每一个概念和亲手踩过的坑一一对上号，最后再回头翻开当初看不懂的《图解大模型》。
+</p>
+
+<div class="goals">
+  <h4>你将学到 <span class="progress-pill" id="p08-learn-prog"></span></h4>
+  <ul class="checklist" data-progress="p08-learn-prog">
+    <li>BPE 分词算法原理，并从零手写一个可编解码中文和 emoji 的迷你 BPE</li>
+    <li>Embedding 向量空间的几何直觉（热力图 + PCA 降维聚类）</li>
+    <li>语言模型的本质：<strong>给定前文，输出下一个 token 的概率分布</strong></li>
+    <li>亲手实现 greedy、temperature、top-k、top-p 四种采样策略</li>
+    <li>Attention（注意力机制）的矩阵直觉与因果掩码，并可视化真实模型的注意力权重</li>
+    <li>Transformer 整体结构与训练本质：通过降低 loss 学会语言规律</li>
+    <li>彻底读懂《图解大模型》第 2、3 章</li>
+  </ul>
+</div>
+
+<div id="chapter-toc"></div>
+
+<h2 id="goal">1. 5 组实验全景</h2>
+
+<div class="tw">
+<table>
+  <tr><th>实验</th><th>要亲手验证的问题</th><th>呼应前面的项目</th></tr>
+  <tr><td><strong>实验 1 · Tokenizer</strong></td><td>文字怎么切成 token？为什么中英文 token 数差别这么大？</td><td><a href="p01.html">P01 计费与上下文</a></td></tr>
+  <tr><td><strong>实验 2 · Embedding</strong></td><td>一串浮点数为什么能代表“语义相近”？</td><td><a href="p04.html">P04 RAG 检索</a></td></tr>
+  <tr><td><strong>实验 3 · 下一个 token 预测</strong></td><td>模型原始输出长啥样？temperature 究竟改了什么？</td><td><a href="p01.html">P01 temperature</a></td></tr>
+  <tr><td><strong>实验 4 · Attention</strong></td><td>模型怎么把前文的代词和主语联系起来？</td><td>全部项目</td></tr>
+  <tr><td><strong>实验 5 · 训练迷你 GPT</strong></td><td>随机初始化的权重怎么一步步“学会”写诗的？</td><td>全部项目</td></tr>
+</table>
+</div>
+
+<h2 id="background">2. 背景知识：先看动画建立直觉</h2>
+
+<h3>2.1 一张图看透大模型如何吐出每一个字</h3>
+
+<figure>
+<svg class="dgm" viewBox="0 0 760 225" role="img" aria-label="大模型生成下一个 token 的完整六步流水线">
+  <rect class="bx" x="14" y="34" width="106" height="58" rx="8"/>
+  <text class="ttl" x="67" y="57" text-anchor="middle">输入文本</text>
+  <text class="sm" x="67" y="76" text-anchor="middle">“服务器内存”</text>
+  <path class="ln" d="M122 63 H146" marker-end="url(#ar)"/>
+
+  <rect class="bx-b" x="150" y="34" width="110" height="58" rx="8"/>
+  <text class="ttl on-b" x="205" y="57" text-anchor="middle">Tokenizer</text>
+  <text class="sm" x="205" y="76" text-anchor="middle">切成 token ID</text>
+  <path class="ln" d="M262 63 H286" marker-end="url(#ar)"/>
+
+  <rect class="bx-p" x="290" y="34" width="110" height="58" rx="8"/>
+  <text class="ttl on-p" x="345" y="57" text-anchor="middle">Embedding</text>
+  <text class="sm" x="345" y="76" text-anchor="middle">ID → 向量</text>
+  <path class="ln" d="M402 63 H426" marker-end="url(#ar)"/>
+
+  <rect class="bx-a" x="430" y="26" width="154" height="74" rx="10"/>
+  <text class="ttl on-a" x="507" y="53" text-anchor="middle">多层 Transformer</text>
+  <text class="sm" x="507" y="73" text-anchor="middle">Attention 交互上下文</text>
+  <text class="sm on-a" x="507" y="89" text-anchor="middle">输出词表打分 logits</text>
+  <path class="ln-a" d="M586 63 H612" marker-end="url(#ar-a)"/>
+
+  <rect class="bx-g" x="616" y="26" width="130" height="74" rx="10"/>
+  <text class="ttl on-g" x="681" y="50" text-anchor="middle">Softmax + 采样</text>
+  <text class="sm" x="681" y="69" text-anchor="middle">不足 35% · 溢出 20%</text>
+  <text class="sm on-g" x="681" y="87" text-anchor="middle">选出 1 个 token</text>
+
+  <!-- 自回归回环 -->
+  <path class="ln-a" d="M681 102 V156 H67 V96" marker-end="url(#ar-a)"/>
+  <rect class="bx-a" x="236" y="138" width="288" height="36" rx="18"/>
+  <text class="lbl on-a" x="380" y="161" text-anchor="middle">把新生成的 token 拼到末尾，继续下一轮循环</text>
+
+  <!-- 对应关系注释 -->
+  <text class="sm" x="205" y="206" text-anchor="middle">实验 1</text>
+  <text class="sm" x="345" y="206" text-anchor="middle">实验 2</text>
+  <text class="sm" x="507" y="206" text-anchor="middle">实验 4 &amp; 5</text>
+  <text class="sm" x="681" y="206" text-anchor="middle">实验 3（temperature 在这里）</text>
+</svg>
+<figcaption>图 8-1　大模型生成的每一个字都在重复这 6 步；你的 5 个实验正好把整条链全拆开</figcaption>
+</figure>
+
+<h3>2.2 强烈推荐先看的 5 个视频（B 站均有中文字幕）</h3>
+<ol>
+  <li><strong>3Blue1Brown《深度学习》前几集</strong>：建立神经网络与训练的几何直觉，不用死抠公式。</li>
+  <li><strong>3Blue1Brown《Transformer 与 Attention》章节</strong>：全网讲 Attention 最直观的可视化动画。</li>
+  <li><strong>Andrej Karpathy《Intro to Large Language Models》</strong>：1 小时鸟瞰大模型全貌。</li>
+  <li><strong>Andrej Karpathy《Let's build the GPT Tokenizer》</strong>：实验 1 的最佳伴侣。</li>
+  <li><strong>Andrej Karpathy《Let's build GPT: from scratch, in code, spelled out》</strong>：实验 5 跟着手敲 2 小时，收获极大。</li>
+</ol>
+
+<div class="box tip">
+  <div class="t">&#128161; 面对数学的正确心态</div>
+  <ul>
+    <li><strong>矩阵乘法</strong>：当成“批量做加权求和”即可。</li>
+    <li><strong>Softmax</strong>：把一组任意大小的原始分数（logits）变成总和为 1 的概率分布。</li>
+    <li><strong>梯度下降</strong>：根据预测误差，把参数往让误差变小的方向挪一小步——具体求导 PyTorch 自动帮你算。</li>
+  </ul>
+  <p>看不懂公式别硬刚，<strong>先写代码跑出数字、画出图</strong>，直觉一下就通了。</p>
+</div>
+
+<h2 id="requirements">3. 需求说明</h2>
+
+<h3><span class="req-tier must">必做</span> 5 组核心实验</h3>
+<ol>
+  <li>
+    <strong>实验 1 · Tokenizer</strong>：
+    <ul>
+      <li>用 <code>tiktoken</code> 和 Qwen 的 tokenizer（<code>transformers</code> 加载）对同一段中文、英文、Python 代码、nginx 配置分词，打印每个片段并对比 token 数量。</li>
+      <li><strong>从零手写迷你 BPE</strong>（<code>minbpe.py</code>）：在几千字语料上训练词表 300～500，实现 <code>train / encode / decode</code>，通过 <code>decode(encode(text)) == text</code>（含中文与 emoji）。</li>
+    </ul>
+  </li>
+  <li>
+    <strong>实验 2 · Embedding</strong>：
+    用 bge 对 3～4 个主题共 20～30 句话向量化，画出余弦相似度热力图，再用 PCA 降维到 2D 画散点图，观察同类句子聚类效果。
+  </li>
+  <li>
+    <strong>实验 3 · 下一个 token 预测与采样</strong>：
+    <ul>
+      <li>CPU 加载小模型（如 <code>Qwen2.5-0.5B-Instruct</code>，以可用为准），打印下一个 token 的 <strong>Top-10 候选与概率</strong>。</li>
+      <li><strong>不用 <code>generate()</code></strong>，手写循环实现 greedy、temperature、top-k、top-p 四种采样。</li>
+      <li>画出 <code>temperature = 0.5 / 1.0 / 2.0</code> 时 Top-10 概率柱状图对比。</li>
+    </ul>
+  </li>
+  <li>
+    <strong>实验 4 · Attention</strong>：
+    <ul>
+      <li>用 NumPy 或 PyTorch 手写 scaled dot-product attention，验证输出形状及每行权重和为 1。</li>
+      <li>加上因果掩码（causal mask），验证每个位置只能看到自己及之前的位置。</li>
+      <li>从实验 3 的小模型提取某一层的真实注意力权重，画热力图观察词与词的关注关系。</li>
+    </ul>
+  </li>
+  <li>
+    <strong>实验 5 · 训练迷你 GPT</strong>：
+    <ul>
+      <li>跟着 Karpathy 实现字符级小型 Transformer，在中文小语料（如几千首唐诗或运维笔记）上用 CPU 训练（控制在 1 小时内）。</li>
+      <li>记录训练集/验证集 loss 曲线，保存早/中/后期生成样本放在一起对比。</li>
+    </ul>
+  </li>
+</ol>
+
+<h3><span class="req-tier opt">选做</span> 延伸验证</h3>
+<ol>
+  <li><strong>KV Cache 实测</strong>：在实验 3 的手写循环里对比开关 KV Cache 生成 200 token 的耗时（呼应 P06）。</li>
+  <li><strong>Base vs Instruct 对比</strong>：给同尺寸 Base 版与 Instruct 版喂同一个问题，对比输出并查看 chat template。</li>
+  <li><strong>小模型调参</strong>：在实验 5 调整层数、Embedding 维度与上下文长度，观察 loss 变化。</li>
+</ol>
+
+<h3><span class="req-tier chal">挑战</span> 更进一步</h3>
+<ol>
+  <li><strong>LoRA 微调体验</strong>：用 <code>peft</code> 对 0.5B 小模型做轻量 LoRA 微调，让它学会特定输出风格（如 P02 日志格式），体验完整微调流水线。</li>
+  <li><strong>BPE 正则预切分</strong>：仿照 GPT-2 先按正则拆分文本再训练 BPE，对比压缩率差异。</li>
+</ol>
+
+<h2 id="architecture">4. 实验目录与接口骨架</h2>
+
+<div class="code" data-lang="text" data-file="目录结构">
+<pre>
+code/p08_llm_lab/
+├── 01_tokenizer.ipynb
+├── minbpe.py              # 你的手写 BPE
+├── 02_embedding.ipynb
+├── 03_next_token.ipynb
+├── 04_attention.ipynb
+├── 05_mini_gpt/
+│   ├── data/              # 中文小语料（如唐诗）
+│   ├── model.py
+│   ├── train.py
+│   └── samples/           # 早/中/后期生成样本
+└── NOTES.md               # 实验发现 + 重读《图解大模型》笔记
+</pre>
+</div>
+
+<div class="code" data-lang="python" data-file="核心函数接口骨架">
+<pre>
+class BPETokenizer:
+    def train(self, text: str, vocab_size: int) -> None:
+        """从 256 个字节起步，反复合并频次最高的相邻 pair，直到达到 vocab_size"""
+    def encode(self, text: str) -> list[int]: ...
+    def decode(self, ids: list[int]) -> str: ...
+
+def sample_next(logits: torch.Tensor, temperature: float = 1.0,
+                top_k: int | None = None, top_p: float | None = None) -> int:
+    """根据末位 logits 采样下一个 token；temperature=0 时退化为 greedy"""
+
+def attention(Q: np.ndarray, K: np.ndarray, V: np.ndarray,
+              causal: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """返回 (输出矩阵, 注意力权重矩阵)，Q/K/V 形状为 (seq_len, dim)"""
+</pre>
+</div>
+
+<h2 id="steps">5. 实现步骤（里程碑）</h2>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M0</span> 看动画建立直觉</span><span class="m-time">4～6 小时（可分散）</span></div>
+  <p>按顺序看完 2.2 节的前 3 个视频。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>合上屏幕，在纸上画出图 8-1 的 6 步流程，并用一句话说清每一步干什么。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M1</span> 实验 1：Tokenizer &amp; 手写 BPE</span><span class="m-time">约 4 小时</span></div>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>能解释为何同段中文在不同分词器下 token 数差异巨大；手写 BPE 通过中文和 emoji 的编解码还原测试。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M2</span> 实验 2：Embedding 可视化</span><span class="m-time">约 2 小时</span></div>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>PCA 2D 散点图中同主题句子明显聚团；找出离群点并思考原因。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M3</span> 实验 3：下一个 token 预测与采样</span><span class="m-time">约 4 小时</span></div>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>手写 greedy 生成与 <code>model.generate(do_sample=False)</code> 结果完全一致；能指着概率柱状图解释 temperature 调高为何容易胡言乱语。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M4</span> 实验 4：Attention</span><span class="m-time">约 3 小时</span></div>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>手写结果与 <code>torch.nn.functional.scaled_dot_product_attention</code> 在浮点误差内一致，并画出真实模型注意力热力图。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M5</span> 实验 5：CPU 训练迷你 GPT</span><span class="m-time">6～8 小时</span></div>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>loss 曲线平滑下降，后期生成样本已具备语料的明显风格（如五言/七言断句）。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M6</span> 重读《图解大模型》</span><span class="m-time">4～6 小时</span></div>
+  <p>对照第 10 节的“重读指南”，把当初看不懂的第 2、3 章再读一遍。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>在 <code>NOTES.md</code> 里为第 2、3 章各写一页自己的理解总结。</div>
+</div>
+
+<h2 id="hints">6. 提示（卡住 15～30 分钟再展开）</h2>
+
+<details class="hint">
+  <summary>提示 1：字节级 BPE 的核心循环</summary>
+  <div class="hint-body">
+    <ol>
+      <li>将语料转为 UTF-8 字节序列（0～255 共 256 个基础 token）。</li>
+      <li>统计所有相邻字节对（pair）的出现频次。</li>
+      <li>选频次最高的 pair 分配新 ID（从 256 递增），把序列中所有该 pair 替换掉并记录合并规则。</li>
+      <li>重复直到达到目标 <code>vocab_size</code>。</li>
+    </ol>
+    <p><code>encode</code> 时按训练记录的合并顺序依次应用规则；从字节起步的好处是永远不会遇到“未登录词（OOV）”，任何生僻字或 emoji 都能无损编码。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 2：获取下一个 token 的 Top-10 概率</summary>
+  <div class="hint-body">
+    <div class="code" data-lang="python">
+<pre>
+inputs = tok(text, return_tensors="pt")
+with torch.no_grad():
+    logits = model(**inputs).logits      # (1, seq_len, vocab_size)
+probs = torch.softmax(logits[0, -1], dim=-1)
+top = torch.topk(probs, 10)
+for p, i in zip(top.values, top.indices):
+    print(repr(tok.decode(i)), f"{p:.3f}")
+</pre>
+    </div>
+    <p>对 Instruct 模型，记得先用 <code>tok.apply_chat_template</code> 包装对话格式。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 3：temperature 与 top-p 实现要点</summary>
+  <div class="hint-body">
+    <ul>
+      <li><strong>temperature</strong>：先算 <code>logits / temperature</code> 再 <code>softmax</code>。除以小于 1 的数会拉大差距让分布更“尖”，除以大于 1 的数会抹平差距让小概率词也有机会被抽中。</li>
+      <li><strong>top-p</strong>：概率降序排列，累加到刚超过 <code>p</code> 为止，其余置 0 并重新归一化后用 <code>torch.multinomial(probs, 1)</code> 抽样。</li>
+    </ul>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 4：提取真实模型注意力权重</summary>
+  <div class="hint-body">
+    <p>加载模型时显式指定 <code>attn_implementation="eager"</code>（部分加速内核不返回注意力矩阵），推理时传 <code>output_attentions=True</code>。返回的 <code>attentions</code> 每层形状为 <code>(batch, heads, seq_len, seq_len)</code>。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 5：让迷你 GPT 在 CPU 上跑得动</summary>
+  <div class="hint-body">
+    <p>推荐参数规模：4 层、4 注意力头、Embedding 维度 128、上下文长度 64～128、batch size 32（百万级以内参数）。若 loss 不降，第一件事检查标签有没有相对输入右移一位！</p>
+  </div>
+</details>
+
+<h2 id="pitfalls">7. 常见坑</h2>
+
+<div class="tw">
+<table>
+  <tr><th>现象</th><th>原因与排查</th></tr>
+  <tr><td>BPE 解码出乱码</td><td>单个汉字占 3 字节，截断位置落在汉字字节中间；可用 <code>errors="replace"</code> 观察</td></tr>
+  <tr><td>手写生成与 <code>generate()</code> 不一致</td><td>忘了套 chat template，或 <code>generate()</code> 默认开启了采样（须设 <code>do_sample=False</code>）</td></tr>
+  <tr><td><code>outputs.attentions</code> 返回 <code>None</code></td><td>需加载时指定 <code>attn_implementation="eager"</code></td></tr>
+  <tr><td>迷你 GPT 的 loss 纹丝不动</td><td>学习率过大/过小、输入与目标没错开一位、或忘了 <code>optimizer.zero_grad()</code></td></tr>
+  <tr><td>迷你 GPT 只会复读同一句话</td><td>语料太小严重过拟合，观察验证集 loss 是否已反弹</td></tr>
+</table>
+</div>
+
+<h2 id="acceptance">8. 验收标准</h2>
+
+<div class="goals">
+  <h4>完工自查清单 <span class="progress-pill" id="p08-acc-prog"></span></h4>
+  <ul class="checklist" data-progress="p08-acc-prog">
+    <li>5 个必做实验全部完成并有可运行的 Notebook / 脚本</li>
+    <li><code>NOTES.md</code> 把每个实验结论与前面 P01～P06 踩过的现象建立联系</li>
+    <li>不看笔记，能向同事讲清大模型生成一个字的完整流程</li>
+    <li>能清晰解释 temperature、top-p、Attention 与 loss 各自的作用</li>
+    <li>重读《图解大模型》第 2、3 章并完成总结</li>
+    <li>在 <code>LEARNING_LOG.md</code> 写复盘：<strong>对比当初刚买书时，现在读起来是什么感觉？</strong></li>
+  </ul>
+</div>
+
+<h2 id="thinking">9. 扩展思考</h2>
+
+<div class="exercise">
+  <h3>没有标准答案的深度思考</h3>
+  <ol>
+    <li>你亲手训出来的迷你 GPT 和 DeepSeek 在核心架构上并无二致，真正拉开差距的究竟是什么？</li>
+    <li>模型表面上只是在“预测下一个 token”，为什么它看起来却具备了推理能力？说说你对“预测”与“理解”关系的理解。</li>
+    <li>结合实验 3 看到的概率分布，解释大模型为什么必然会产生“幻觉”？</li>
+    <li>分词方式如何影响模型能力？为什么很多大模型数不清英文单词 <code>strawberry</code> 里有几个 <code>r</code>？</li>
+    <li>结合选做 2，Instruct 微调和对齐给 Base 模型带来了哪些脱胎换骨的变化？</li>
+  </ol>
+</div>
+
+<h2 id="refs">10. 参考资料与《图解大模型》重读指南</h2>
+
+<ul>
+  <li>3Blue1Brown 深度学习与 Transformer 系列（B 站官方中字）</li>
+  <li>Andrej Karpathy：<a href="https://github.com/karpathy/minbpe" target="_blank" rel="noopener">minbpe</a> 与 <a href="https://github.com/karpathy/nanoGPT" target="_blank" rel="noopener">nanoGPT</a>（先自己写，卡住再对照）</li>
+  <li><a href="https://huggingface.co/docs/transformers" target="_blank" rel="noopener">Hugging Face Transformers 文档</a></li>
+</ul>
+
+<div class="tw">
+<table>
+  <tr><th>《图解大模型》章节</th><th>做完 P08 后现在怎么读</th></tr>
+  <tr><td>第 1 章 · 大语言模型简介</td><td>快速通读，大部分内容你都已亲身经历</td></tr>
+  <tr><td><strong>第 2 章 · 词元和嵌入</strong></td><td><strong>精读</strong>：对照实验 1、2，每张示意图你都能想到对应代码</td></tr>
+  <tr><td><strong>第 3 章 · LLM 的内部机制</strong></td><td><strong>精读</strong>：对照实验 3、4、5，重点看 Transformer、Attention 与 KV 缓存</td></tr>
+  <tr><td>第 4、5 章 · 分类与聚类</td><td>选读，和 P02、P04 对照表示模型的价值</td></tr>
+  <tr><td>第 6 章 · 提示工程</td><td>快速回顾，查漏补缺 P02 没用过的技巧</td></tr>
+  <tr><td>第 7 章 · 高级生成与工具</td><td>对照 P03 读 Agent 章节</td></tr>
+  <tr><td>第 8 章 · 语义搜索与 RAG</td><td>对照 P04 精读，重点看未实现的检索优化</td></tr>
+  <tr><td>第 9～12 章 · 多模态与微调</td><td>按兴趣选读；做了 LoRA 挑战则精读第 12 章</td></tr>
+</table>
+</div>
+
+<div id="pager"></div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>

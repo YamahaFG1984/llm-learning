@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P05 · AI 后端服务化 — 后端工程师的大模型实战路线</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-project="5">
+<div id="app">
+<aside id="sidebar"></aside>
+<main>
+
+<span class="chapter-eyebrow">阶段二 · 搭 AI 应用 · P05</span>
+<h1>AI 后端服务化</h1>
+<div class="meta-row">
+  <span class="pill accent">难度 ⭐⭐⭐</span>
+  <span class="pill">建议用时：1～2 周</span>
+  <span class="pill blue">老本行：后端开发全套</span>
+</div>
+<p class="lede">
+  把 P01 的聊天和 P04 的 RAG 封装成一个<strong>能真正上线的多用户 HTTP 服务</strong>：支持鉴权、双维度限流、实时计费、SSE 流式转发与容器化部署。
+  这是你最擅长的主场，本项目的核心问题是：<strong>AI 服务和传统 CRUD 服务究竟有哪些工程差异？</strong>
+</p>
+
+<div class="goals">
+  <h4>你将学到 <span class="progress-pill" id="p05-learn-prog"></span></h4>
+  <ul class="checklist" data-progress="p05-learn-prog">
+    <li>AI 服务的五大特殊性：慢、流式、按量烧钱、上游不稳定、输出不确定</li>
+    <li>FastAPI + <code>AsyncOpenAI</code> 全链路异步，避免阻塞事件循环</li>
+    <li>用 SSE 将模型流式输出转发给前端，并设计自己的流式事件协议</li>
+    <li>多用户会话、消息与 token 账单的数据库建模</li>
+    <li>双维度限流：每分钟请求数（RPM）与每天 token 额度（TPD）</li>
+    <li>客户端断开时取消上游生成、流式中途出错的优雅处理</li>
+    <li>Docker Compose 一键部署与并发压测</li>
+  </ul>
+</div>
+
+<div id="chapter-toc"></div>
+
+<h2 id="goal">1. 项目目标</h2>
+
+<div class="code" data-lang="text" data-file="curl 流式调用效果">
+<pre>
+$ curl -N http://localhost:8000/v1/conversations/42/messages \
+    -H "Authorization: Bearer user-key-xxx" \
+    -H "Content-Type: application/json" \
+    -d '{"content": "nginx 怎么配置健康检查？", "use_kb": true}'
+
+event: delta
+data: {"text": "nginx 开源版"}
+
+event: delta
+data: {"text": "本身只支持被动健康检查……"}
+
+event: done
+data: {"message_id": 318, "usage": {"prompt_tokens": 1820, "completion_tokens": 260}, "cost_cny": 0.0031}
+</pre>
+</div>
+
+<h2 id="background">2. 背景知识：AI 服务和普通 CRUD 有什么不同？</h2>
+
+<h3>2.1 五个本质差异</h3>
+
+<div class="tw">
+<table>
+  <tr><th>维度</th><th>普通 CRUD 接口</th><th>大模型 AI 接口</th><th>带来的工程要求</th></tr>
+  <tr><td>响应时间</td><td>几十毫秒</td><td>几秒到几十秒</td><td><strong>必须全异步</strong>，否则几个请求就把 worker 占死</td></tr>
+  <tr><td>响应方式</td><td>一次性 JSON</td><td>SSE 流式逐段推送</td><td>反向代理不能缓冲；中途报错无法再改 HTTP 状态码</td></tr>
+  <tr><td>单次成本</td><td>几乎可忽略</td><td><strong>每个请求都花钱</strong>，且与长度成正比</td><td>必须鉴权、按 token 限流、落库记账</td></tr>
+  <tr><td>上游依赖</td><td>自己的数据库</td><td>第三方 API（会限流、超时、偶发抖动）</td><td>合理超时、重试、降级、多上游路由</td></tr>
+  <tr><td>输出确定性</td><td>确定</td><td>非确定</td><td>日志留痕、异常兜底</td></tr>
+</table>
+</div>
+
+<h3>2.2 为什么一定要用异步</h3>
+<div class="box warn">
+  <div class="t">&#9888; FastAPI 里最常见的致命陷阱</div>
+  <p>
+    在 <code>async def</code> 路由里调用<strong>同步阻塞</strong>的 <code>OpenAI()</code> 客户端！
+    这会在等待模型的 10 秒里锁死整个事件循环，让所有并发请求全部排队，吞吐比纯同步还惨。
+    必须全程使用 <code>AsyncOpenAI</code> 和异步数据库驱动（如 <code>aiosqlite</code> / <code>asyncpg</code>）。
+  </p>
+</div>
+
+<h3>2.3 SSE 流式转发全链路</h3>
+
+<figure>
+<svg class="dgm" viewBox="0 0 760 300" role="img" aria-label="浏览器、AI 后端服务、数据库与大模型 API 之间的 SSE 流式转发时序">
+  <rect class="bx" x="20" y="14" width="100" height="36" rx="8"/>
+  <text class="ttl" x="70" y="37" text-anchor="middle">前端 / curl</text>
+  <path class="ln-d" d="M70 50 V286"/>
+
+  <rect class="bx-a" x="210" y="14" width="136" height="36" rx="8"/>
+  <text class="ttl on-a" x="278" y="37" text-anchor="middle">你的 FastAPI 服务</text>
+  <path class="ln-d" d="M278 50 V286"/>
+
+  <rect class="bx-g" x="430" y="14" width="110" height="36" rx="8"/>
+  <text class="ttl on-g" x="485" y="37" text-anchor="middle">数据库</text>
+  <path class="ln-d" d="M485 50 V286"/>
+
+  <rect class="bx-b" x="612" y="14" width="128" height="36" rx="8"/>
+  <text class="ttl on-b" x="676" y="37" text-anchor="middle">大模型 API</text>
+  <path class="ln-d" d="M676 50 V286"/>
+
+  <path class="ln" d="M74 78 H274" marker-end="url(#ar)"/>
+  <text class="mono sm" x="174" y="71" text-anchor="middle">POST /messages</text>
+
+  <rect class="bx-p" x="202" y="88" width="152" height="24" rx="5"/>
+  <text class="sm on-p" x="278" y="104" text-anchor="middle">鉴权 · RPM/Token 限流</text>
+
+  <path class="ln-g" d="M282 128 H481" marker-end="url(#ar-g)"/>
+  <text class="sm on-g" x="382" y="121" text-anchor="middle">读历史 · 存用户消息</text>
+
+  <path class="ln-b" d="M282 152 H672" marker-end="url(#ar-b)"/>
+  <text class="sm on-b" x="576" y="145" text-anchor="middle">AsyncOpenAI 流式请求</text>
+
+  <!-- 循环框 -->
+  <rect class="bx-d" x="42" y="168" width="664" height="58" rx="8"/>
+  <text class="sm on-a" x="54" y="185">loop 每收到一个 chunk</text>
+  <path class="ln-b" d="M672 198 H282" marker-end="url(#ar-b)"/>
+  <text class="mono sm" x="485" y="192" text-anchor="middle">delta chunk</text>
+  <path class="ln-a" d="M274 214 H74" marker-end="url(#ar-a)"/>
+  <text class="mono sm on-a" x="174" y="208" text-anchor="middle">event: delta</text>
+
+  <path class="ln-g" d="M282 248 H481" marker-end="url(#ar-g)"/>
+  <text class="sm on-g" x="382" y="241" text-anchor="middle">存完整回复 + token 记账</text>
+
+  <path class="ln-a" d="M274 272 H74" marker-end="url(#ar-a)"/>
+  <text class="mono sm on-a" x="174" y="266" text-anchor="middle">event: done (含 usage)</text>
+</svg>
+<figcaption>图 5-1　HTTP 200 头在首字节时就已发出，流式中途出错只能靠自定义 event: error 通知前端</figcaption>
+</figure>
+
+<div class="box tip">
+  <div class="t">&#128161; 运维老本行提醒：nginx 反向代理 SSE</div>
+  <p>
+    上线后如果在 FastAPI 前面挂了 nginx，务必对流式路径配置 <code>proxy_buffering off;</code>
+    （或在响应头加上 <code>X-Accel-Buffering: no</code>），否则 nginx 会把响应攒满缓冲区才转发，打字机效果瞬间消失。
+  </p>
+</div>
+
+<h3>2.4 Token 维度的限流</h3>
+<p>
+  单按“每分钟请求数”限流远远不够——一次 100 token 的闲聊和一次 10 万 token 的长文总结成本相差一千倍。
+  难点在于<strong>请求发出前不知道输出会有多长</strong>：工程上通常“先按输入长度预估放行，流结束后按实际 <code>usage</code> 扣减当日额度”。
+</p>
+
+<h2 id="requirements">3. 需求说明</h2>
+
+<h3><span class="req-tier must">必做</span> 核心接口与工程要求</h3>
+<ol>
+  <li>
+    <strong>REST + SSE 接口设计</strong>：
+    <ul>
+      <li><code>POST /v1/conversations</code>：创建会话（可指定 system prompt）</li>
+      <li><code>GET /v1/conversations</code>：列出当前用户的全部会话</li>
+      <li><code>GET /v1/conversations/{id}/messages</code>：获取指定会话的历史消息</li>
+      <li><code>DELETE /v1/conversations/{id}</code>：删除会话</li>
+      <li><code>POST /v1/conversations/{id}/messages</code>：发消息并 SSE 流式返回；<code>use_kb=true</code> 时接入 P04 的 RAG</li>
+      <li><code>GET /v1/usage</code>：查询当前用户的 token 用量与费用汇总</li>
+    </ul>
+  </li>
+  <li><strong>全链路异步</strong>：使用 <code>AsyncOpenAI</code> 与异步 ORM，不阻塞事件循环。</li>
+  <li><strong>持久化</strong>：SQLite + SQLAlchemy 2.0（或 SQLModel），至少包含 <code>users</code>、<code>conversations</code>、<code>messages</code> 三张表，记录每条回复的 token 与模型名。</li>
+  <li><strong>鉴权与隔离</strong>：每用户独立 API Key（请求头 <code>Authorization: Bearer &lt;key&gt;</code>），数据库存哈希不存明文；严格隔离，用户不能读写他人会话。</li>
+  <li><strong>双维度限流</strong>：每用户每分钟请求上限 + 每天 token 上限，超限返回 HTTP 429 并说明原因。</li>
+  <li><strong>SSE 事件协议</strong>：至少定义 <code>delta</code>、<code>done</code>（带用量与费用）、<code>error</code> 三种事件。</li>
+  <li><strong>上下文控制 &amp; 超时</strong>：发给模型的历史消息有上限；上游调用设置合理超时。</li>
+  <li><strong>容器化部署</strong>：编写 <code>Dockerfile</code> 和 <code>docker-compose.yml</code>，一条命令拉起服务。</li>
+</ol>
+
+<h3><span class="req-tier opt">选做</span> 生产级打磨</h3>
+<ol>
+  <li><strong>客户端断开即取消上游</strong>：用户关页面时立即中断上游流，避免白烧钱。</li>
+  <li><strong>极简前端页面</strong>：单个 HTML 文件实现会话切换、发消息、实时渲染 SSE 流。</li>
+  <li><strong>结构化日志</strong>：全链路 <code>request_id</code>，记录用户、首 token 延迟（TTFT）、总耗时与 token 数。</li>
+  <li><strong>升级 PostgreSQL + Alembic</strong> 迁移脚本。</li>
+  <li><strong>并发压测</strong>：用 <code>hey</code> 或 <code>locust</code> 压测并记录并发表现。</li>
+</ol>
+
+<h3><span class="req-tier chal">挑战</span> 平台级能力</h3>
+<ol>
+  <li>
+    <strong>打造 OpenAI 兼容的 LLM 网关（强烈推荐）</strong>：实现 <code>POST /v1/chat/completions</code>（含流式），让任意 OpenAI 客户端（包括你的 P01！）改个 <code>base_url</code> 就能接入：
+    <ul>
+      <li>支持多上游（DeepSeek、通义千问）按模型名路由；</li>
+      <li>主上游失败时自动降级切换备用上游；</li>
+      <li>统一计量计费。</li>
+    </ul>
+  </li>
+  <li><strong>语义缓存</strong>：用 P04 的 Embedding 判断新问题与历史问题高度相似时直接命中缓存。思考：什么场景很香，什么场景极其危险？</li>
+</ol>
+
+<h2 id="architecture">4. 架构设计</h2>
+
+<h3>4.1 模块划分与数据模型</h3>
+
+<figure>
+<svg class="dgm" viewBox="0 0 760 240" role="img" aria-label="P05 AI 后端服务的分层架构与 ER 数据模型">
+  <!-- 左侧架构 -->
+  <rect class="bx" x="14" y="16" width="380" height="208" rx="10"/>
+  <text class="ttl" x="28" y="38">服务分层架构</text>
+
+  <rect class="bx-b" x="28" y="54" width="110" height="44" rx="7"/>
+  <text class="lbl on-b" x="83" y="73" text-anchor="middle">api/ 路由层</text>
+  <text class="sm" x="83" y="89" text-anchor="middle">REST + SSE</text>
+
+  <rect class="bx-r" x="158" y="54" width="102" height="44" rx="7"/>
+  <text class="lbl on-r" x="209" y="73" text-anchor="middle">deps.py</text>
+  <text class="sm" x="209" y="89" text-anchor="middle">鉴权 · 限流</text>
+
+  <rect class="bx-a" x="28" y="118" width="110" height="46" rx="7"/>
+  <text class="lbl on-a" x="83" y="138" text-anchor="middle">services/chat</text>
+  <text class="sm" x="83" y="154" text-anchor="middle">核心编排逻辑</text>
+
+  <rect class="bx-g" x="158" y="118" width="102" height="46" rx="7"/>
+  <text class="lbl on-g" x="209" y="138" text-anchor="middle">repo/</text>
+  <text class="sm" x="209" y="154" text-anchor="middle">异步 DB 访问</text>
+
+  <rect class="bx-p" x="278" y="118" width="102" height="46" rx="7"/>
+  <text class="lbl on-p" x="329" y="138" text-anchor="middle">P04 RAG</text>
+  <text class="sm" x="329" y="154" text-anchor="middle">可选检索</text>
+
+  <rect class="bx-a" x="28" y="176" width="232" height="36" rx="7"/>
+  <text class="mono sm on-a" x="144" y="199" text-anchor="middle">llm.py (AsyncOpenAI) → 大模型 API</text>
+
+  <path class="ln" d="M140 76 H154" marker-end="url(#ar)"/>
+  <path class="ln" d="M83 100 V114" marker-end="url(#ar)"/>
+  <path class="ln" d="M140 141 H154" marker-end="url(#ar)"/>
+  <path class="ln-p" d="M262 141 H274" marker-end="url(#ar-p)"/>
+  <path class="ln-a" d="M83 166 V172" marker-end="url(#ar-a)"/>
+
+  <!-- 右侧 ER 图 -->
+  <rect class="bx" x="414" y="16" width="332" height="208" rx="10"/>
+  <text class="ttl" x="428" y="38">核心数据模型（ER 关系）</text>
+
+  <rect class="bx-b" x="428" y="52" width="136" height="66" rx="7"/>
+  <text class="mono on-b" x="438" y="70">USER</text>
+  <text class="sm" x="438" y="86">id · name</text>
+  <text class="sm" x="438" y="100">api_key_hash</text>
+  <text class="sm" x="438" y="112">daily_token_limit</text>
+
+  <rect class="bx-g" x="596" y="52" width="136" height="66" rx="7"/>
+  <text class="mono on-g" x="606" y="70">CONVERSATION</text>
+  <text class="sm" x="606" y="86">id · user_id</text>
+  <text class="sm" x="606" y="100">title · system_prompt</text>
+  <text class="sm" x="606" y="112">created_at</text>
+
+  <rect class="bx-a" x="496" y="140" width="236" height="72" rx="7"/>
+  <text class="mono on-a" x="506" y="158">MESSAGE</text>
+  <text class="sm" x="506" y="174">id · conversation_id · role · content</text>
+  <text class="sm" x="506" y="190">prompt_tokens · completion_tokens</text>
+  <text class="sm" x="506" y="204">model · created_at</text>
+
+  <path class="ln" d="M566 85 H592" marker-end="url(#ar)"/>
+  <text class="sm" x="579" y="78" text-anchor="middle">1:N</text>
+  <path class="ln" d="M664 120 V136" marker-end="url(#ar)"/>
+  <text class="sm" x="680" y="132">1:N</text>
+</svg>
+<figcaption>图 5-2　左侧为 FastAPI 异步分层，右侧为多用户会话与计量表结构</figcaption>
+</figure>
+
+<div class="box note">
+  <div class="t">&#129300; 数据库设计思考</div>
+  <p>API Key 为什么存哈希值而不是明文？每日已用 token 数，是每次实时 <code>SUM()</code> 聚合 <code>MESSAGE</code> 表，还是单独维护一张日用量计数表？各有什么利弊？</p>
+</div>
+
+<h3>4.2 建议的目录结构</h3>
+
+<div class="code" data-lang="text" data-file="目录结构">
+<pre>
+code/p05_ai_backend/
+├── app/
+│   ├── main.py
+│   ├── config.py
+│   ├── deps.py                # 鉴权、限流依赖注入
+│   ├── llm.py                 # AsyncOpenAI 封装
+│   ├── models.py              # ORM 表定义
+│   ├── schemas.py             # Pydantic 请求/响应
+│   ├── api/
+│   │   ├── conversations.py
+│   │   ├── usage.py
+│   │   └── openai_compat.py   # 挑战：LLM 网关
+│   ├── services/chat.py
+│   └── repo/
+├── static/index.html          # 选做：极简前端
+├── tests/
+├── Dockerfile
+└── docker-compose.yml
+</pre>
+</div>
+
+<h3>4.3 关键接口骨架</h3>
+
+<div class="code" data-lang="python" data-file="app/llm.py &amp; app/services/chat.py">
+<pre>
+class AsyncLLM:
+    async def stream_chat(self, messages: list[dict], model: str) -> AsyncIterator[StreamEvent]:
+        """逐段产出文本；结束时产出携带 usage 的事件"""
+
+async def send_message(user: User, conv_id: int, content: str, use_kb: bool) -> AsyncIterator[str]:
+    """权限检查 → 读历史 → 可选 RAG 检索 → 调用模型 → 产出 SSE 文本 → 落库与记账"""
+</pre>
+</div>
+
+<h2 id="steps">5. 实现步骤（里程碑）</h2>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M1</span> 最小异步流式接口</span><span class="m-time">约 2 小时</span></div>
+  <p>先不接数据库和鉴权，写一个 <code>POST /chat</code> 用 SSE 流式返回回答。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong><code>curl -N</code> 逐字输出；同时开 5 个终端并发请求，确认 5 个都在<strong>同时</strong>输出而不是排队。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M2</span> 数据库与会话 CRUD</span><span class="m-time">约 3 小时</span></div>
+  <p>引入异步 SQLAlchemy 与三张核心表，打通会话持久化。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>创建会话 → 连发 3 条消息 → 重启服务 → 再发一条，模型仍能记住上下文。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M3</span> 鉴权 + 双维度限流 + 计费</span><span class="m-time">约 3 小时</span></div>
+  <p>实现 Bearer Key 鉴权、会话归属检查、RPM/TPD 限流和 <code>/v1/usage</code>。</p>
+  <div class="checkpoint">
+    <strong>✅ 检查点：</strong>
+    <ul>
+      <li>用户 A 访问用户 B 的会话返回 404（想想为什么返回 404 比 403 更安全）。</li>
+      <li>把 token 上限调得很低，验证超限立刻返回 429。</li>
+      <li><code>/v1/usage</code> 统计的 token 与厂商后台账单基本一致。</li>
+    </ul>
+  </div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M4</span> 接入 RAG + 流式错误处理</span><span class="m-time">约 2 小时</span></div>
+  <p>打通 <code>use_kb=true</code> 开关，完善上游断网/报错处理。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong>故意改错上游 API Key，前端收到 <code>event: error</code>，服务不崩且数据库里不残留半截脏消息。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M5</span> Docker Compose 部署 + 压测</span><span class="m-time">约 2 小时</span></div>
+  <p>编写容器编排文件并用压测工具测并发指标。</p>
+  <div class="checkpoint"><strong>✅ 检查点：</strong><code>docker compose up</code> 一条命令启动；记录并发数、P95 延迟与首 token 延迟。</div>
+</div>
+
+<div class="milestone">
+  <div class="m-head"><span class="m-title"><span class="m-num">M6</span> 选做与挑战</span><span class="m-time">剩余时间</span></div>
+  <p>强烈推荐完成“LLM 网关”挑战，它在 <a href="p06.html">P06</a> 和 <a href="p09.html">P09</a> 都能直接派上用场。</p>
+</div>
+
+<h2 id="hints">6. 提示（卡住 15～30 分钟再展开）</h2>
+
+<details class="hint">
+  <summary>提示 1：FastAPI 里怎么返回 SSE？</summary>
+  <div class="hint-body">
+    <div class="code" data-lang="python">
+<pre>
+async def gen():
+    async for piece in llm.stream_chat(...):
+        yield f"event: delta\ndata: {json.dumps({'text': piece}, ensure_ascii=False)}\n\n"
+    yield f"event: done\ndata: {json.dumps(meta)}\n\n"
+
+return StreamingResponse(gen(), media_type="text/event-stream")
+</pre>
+    </div>
+    <p>注意每条 SSE 事件必须以<strong>两个换行符 <code>\n\n</code></strong> 结尾；也可以用 <code>sse-starlette</code> 库省去手工拼装。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 2：怎么检测客户端断开并取消上游请求？</summary>
+  <div class="hint-body">
+    <p>在异步生成器里检查 <code>await request.is_disconnected()</code>，或在 <code>try ... except asyncio.CancelledError</code> 中主动调用上游流对象的 <code>await stream.close()</code>。</p>
+    <p>用 <code>curl -N</code> 请求并在输出两句后按 <code>Ctrl+C</code>，看服务端日志验证上游流确实已关闭。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 3：流式响应中管理数据库 Session 的大坑</summary>
+  <div class="hint-body">
+    <p>通过 FastAPI <code>Depends(get_db)</code> 注入的 Session，在 <code>StreamingResponse</code> 开始吐流时可能已经被关闭。稳妥做法：流开始前查完所需数据，流结束后在生成器内用 <code>async with async_session() as db:</code> 新开独立事务写库。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 4：单实例 vs 多实例限流</summary>
+  <div class="hint-body">
+    <p>单实例用内存字典 + 滑动窗口/令牌桶即可；多实例部署换成 Redis（<code>INCR</code> + <code>EXPIRE</code> 控 RPM，<code>INCRBY</code> 按天设 TTL 控 token 额度）。设计好限流接口，让存储实现可插拔。</p>
+  </div>
+</details>
+
+<details class="hint">
+  <summary>提示 5：OpenAI 兼容网关的关键细节</summary>
+  <div class="hint-body">
+    <ul>
+      <li>OpenAI 流式协议每个 chunk 格式是 <code>data: {...}\n\n</code>（不带 <code>event:</code> 行），最后以 <code>data: [DONE]\n\n</code> 结束。</li>
+      <li>上游失败切换（Failover）只能在<strong>尚未向客户端写出任何字节前</strong>执行，否则客户端会看到两段拼在一起的乱码回答。</li>
+      <li>用 P01 命令行工具把 <code>base_url</code> 指向你的网关，直接跑通即验收成功！</li>
+    </ul>
+  </div>
+</details>
+
+<h2 id="pitfalls">7. 常见坑</h2>
+
+<div class="tw">
+<table>
+  <tr><th>现象</th><th>原因与排查</th></tr>
+  <tr><td>并发稍高，全部请求集体卡顿</td><td>在 <code>async def</code> 里混用了同步 OpenAI 客户端或同步数据库驱动</td></tr>
+  <tr><td>浏览器里等半天一次性弹出全文</td><td>反向代理开了缓冲，或自定义中间件把响应体读完才放行</td></tr>
+  <tr><td>SQLite 报 <code>database is locked</code></td><td>高并发写入冲突；缩短事务时间、开启 WAL 模式，或升级 PostgreSQL</td></tr>
+  <tr><td>中文变成 <code>\u4f60\u597d</code></td><td><code>json.dumps</code> 没加 <code>ensure_ascii=False</code></td></tr>
+  <tr><td>用户关页面后账单还在涨</td><td>没处理客户端断开取消上游流</td></tr>
+  <tr><td>数据库出现空内容 assistant 记录</td><td>流式中途异常时仍执行了写库逻辑</td></tr>
+  <tr><td>用户 A 能看到用户 B 的会话</td><td>查询语句只按 <code>conversation_id</code> 查，漏了 <code>AND user_id = ?</code></td></tr>
+</table>
+</div>
+
+<h2 id="acceptance">8. 验收标准</h2>
+
+<div class="goals">
+  <h4>完工自查清单 <span class="progress-pill" id="p05-acc-prog"></span></h4>
+  <ul class="checklist" data-progress="p05-acc-prog">
+    <li>所有“必做”需求全部完成</li>
+    <li>5 个并发请求能真正同时流式输出</li>
+    <li>自动化测试覆盖：鉴权、越权访问、限流、上游报错（Mock 大模型）</li>
+    <li><code>docker compose up</code> 一条命令启动</li>
+    <li>能清晰讲出：AI 服务与 CRUD 服务的至少 4 点工程差异及对应解法</li>
+    <li>在 <code>LEARNING_LOG.md</code> 写了复盘并附上压测数据</li>
+  </ul>
+</div>
+
+<h2 id="thinking">9. 扩展思考</h2>
+
+<div class="exercise">
+  <h3>没有标准答案的深度思考</h3>
+  <ol>
+    <li>假如日活 10 万、每人每天聊 20 轮，按当前 DeepSeek 价格算一个月要花多少钱？有哪些工程手段能把成本打下来？</li>
+    <li>用户投诉“AI 胡说八道”，你怎么排查？需要记录哪些日志？留存用户对话又带来什么隐私与合规问题？</li>
+    <li>模型厂商悄然升级了权重，导致回答风格突变，你如何在服务端架构上做灰度与回归保护？</li>
+    <li>语义缓存在什么问题上会返回严重过时的错误答案？（提示：“今天的告警有哪些？”）</li>
+    <li>如果要支持网页上常见的“停止生成”和“重新生成”按钮，接口协议和数据库表结构要怎么改？</li>
+  </ol>
+</div>
+
+<h2 id="refs">10. 参考资料</h2>
+
+<ul>
+  <li><a href="https://fastapi.tiangolo.com/zh/" target="_blank" rel="noopener">FastAPI 中文文档</a>：重点看异步、依赖注入、<code>StreamingResponse</code>。</li>
+  <li><a href="https://developer.mozilla.org/zh-CN/docs/Web/API/Server-sent_events/Using_server-sent_events" target="_blank" rel="noopener">MDN：Server-Sent Events 指南</a></li>
+  <li><a href="https://docs.sqlalchemy.org/en/20/orm/extensions/asyncio.html" target="_blank" rel="noopener">SQLAlchemy 2.0 异步文档</a></li>
+  <li>开源 LLM 网关参考：LiteLLM、One API（做完挑战后对比参考架构）。</li>
+  <li><strong>《图解大模型》</strong>：本项目以 Web 后端工程实践为主，无直接对应章节。</li>
+</ul>
+
+<div id="pager"></div>
+</main>
+</div>
+<script src="assets/site.js"></script>
+</body>
+</html>
